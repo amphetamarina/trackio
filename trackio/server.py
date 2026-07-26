@@ -546,6 +546,29 @@ def assert_can_mutate_runs(request: Request) -> None:
     )
 
 
+def assert_can_mutate_trace_annotations(request: Request) -> None:
+    if not on_spaces():
+        if check_write_access(request, write_token):
+            return
+        raise TrackioAPIError(
+            "A write_token is required to create, edit, or delete trace annotations. "
+            "Open the dashboard using the link that includes the write_token query parameter."
+        )
+    hf_tok = _hf_access_token(request)
+    if hf_tok is not None:
+        try:
+            check_oauth_token_has_write_access(hf_tok)
+        except PermissionError as e:
+            raise TrackioAPIError(str(e)) from e
+        return
+    if check_write_access(request, write_token):
+        return
+    raise TrackioAPIError(
+        "Sign in with Hugging Face to create, edit, or delete trace annotations. "
+        "You need write access to this Space."
+    )
+
+
 def get_run_mutation_status(request: Request) -> dict[str, Any]:
     if not on_spaces():
         if check_write_access(request, write_token):
@@ -1119,6 +1142,74 @@ _ALLOWED_TRACE_SORTS = {
     "step_asc",
     "step_desc",
 }
+_TRACE_ANNOTATION_MAX_TRACE_IDS = 100
+_TRACE_ANNOTATION_MAX_SELECTED_TEXT = 10_000
+_TRACE_ANNOTATION_MAX_NOTE = 10_000
+_TRACE_ANNOTATION_MAX_TAGS = 20
+_TRACE_ANNOTATION_MAX_TAG_LENGTH = 64
+_TRACE_ANNOTATION_MAX_CONTEXT = 256
+_TRACE_ANNOTATION_TARGET_RE = re.compile(
+    r"^(content(?::\d+)?|reasoning_content|tool_calls:\d+|function_call)$"
+)
+
+
+def _normalize_trace_annotation_tags(tags: Any) -> list[str]:
+    if tags is None:
+        return []
+    if not isinstance(tags, list):
+        raise TrackioAPIError("tags must be a list of strings")
+    if len(tags) > _TRACE_ANNOTATION_MAX_TAGS:
+        raise TrackioAPIError(
+            f"tags cannot contain more than {_TRACE_ANNOTATION_MAX_TAGS} entries"
+        )
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for tag in tags:
+        if not isinstance(tag, str):
+            raise TrackioAPIError("tags must contain only strings")
+        value = tag.strip()
+        if not value:
+            continue
+        if len(value) > _TRACE_ANNOTATION_MAX_TAG_LENGTH:
+            raise TrackioAPIError(
+                f"tags cannot be longer than {_TRACE_ANNOTATION_MAX_TAG_LENGTH} characters"
+            )
+        key = value.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(value)
+    return normalized
+
+
+def _normalize_trace_annotation_note(note: Any) -> str:
+    if not isinstance(note, str):
+        raise TrackioAPIError("note must be a string")
+    value = note.strip()
+    if len(value) > _TRACE_ANNOTATION_MAX_NOTE:
+        raise TrackioAPIError(
+            f"note cannot be longer than {_TRACE_ANNOTATION_MAX_NOTE} characters"
+        )
+    return value
+
+
+def _normalize_trace_ids(trace_ids: Any) -> list[str]:
+    if not isinstance(trace_ids, list):
+        raise TrackioAPIError("trace_ids must be a list of strings")
+    if len(trace_ids) > _TRACE_ANNOTATION_MAX_TRACE_IDS:
+        raise TrackioAPIError(
+            f"trace_ids cannot contain more than {_TRACE_ANNOTATION_MAX_TRACE_IDS} entries"
+        )
+    normalized = []
+    seen = set()
+    for trace_id in trace_ids:
+        if not isinstance(trace_id, str) or not trace_id:
+            raise TrackioAPIError("trace_ids must contain non-empty strings")
+        if trace_id in seen:
+            continue
+        seen.add(trace_id)
+        normalized.append(trace_id)
+    return normalized
 
 
 def get_traces(
@@ -1170,6 +1261,120 @@ def get_trace_steps(
     run_id: str | None = None,
 ) -> dict[str, Any]:
     return SQLiteStorage.get_trace_steps(project, run, run_id=run_id)
+
+
+def get_trace_annotations(project: str, trace_ids: list[str]) -> list[dict[str, Any]]:
+    project = _validate_project_name(project)
+    return SQLiteStorage.get_trace_annotations(project, _normalize_trace_ids(trace_ids))
+
+
+def get_trace_annotation_tags(project: str) -> list[dict[str, Any]]:
+    project = _validate_project_name(project)
+    return SQLiteStorage.get_trace_annotation_tags(project)
+
+
+def create_trace_annotation(
+    request: Request,
+    project: str,
+    trace_id: str,
+    message_index: int,
+    content_target: str,
+    start_offset: int,
+    end_offset: int,
+    selected_text: str,
+    prefix: str = "",
+    suffix: str = "",
+    note: str = "",
+    tags: list[str] | None = None,
+) -> dict[str, Any]:
+    assert_can_mutate_trace_annotations(request)
+    project = _validate_project_name(project)
+    if not isinstance(trace_id, str) or not trace_id:
+        raise TrackioAPIError("trace_id must be a non-empty string")
+    if isinstance(message_index, bool) or not isinstance(message_index, int):
+        raise TrackioAPIError("message_index must be an integer")
+    if message_index < 0:
+        raise TrackioAPIError("message_index cannot be negative")
+    if not isinstance(content_target, str) or not _TRACE_ANNOTATION_TARGET_RE.fullmatch(
+        content_target
+    ):
+        raise TrackioAPIError("content_target is not supported")
+    if (
+        isinstance(start_offset, bool)
+        or not isinstance(start_offset, int)
+        or isinstance(end_offset, bool)
+        or not isinstance(end_offset, int)
+        or start_offset < 0
+        or end_offset <= start_offset
+    ):
+        raise TrackioAPIError("annotation offsets are invalid")
+    if not isinstance(selected_text, str) or not selected_text.strip():
+        raise TrackioAPIError("selected_text must contain visible text")
+    if len(selected_text) > _TRACE_ANNOTATION_MAX_SELECTED_TEXT:
+        raise TrackioAPIError(
+            "selected_text cannot be longer than "
+            f"{_TRACE_ANNOTATION_MAX_SELECTED_TEXT} characters"
+        )
+    if not isinstance(prefix, str) or not isinstance(suffix, str):
+        raise TrackioAPIError("prefix and suffix must be strings")
+    if (
+        len(prefix) > _TRACE_ANNOTATION_MAX_CONTEXT
+        or len(suffix) > _TRACE_ANNOTATION_MAX_CONTEXT
+    ):
+        raise TrackioAPIError(
+            f"prefix and suffix cannot exceed {_TRACE_ANNOTATION_MAX_CONTEXT} characters"
+        )
+    normalized_note = _normalize_trace_annotation_note(note)
+    normalized_tags = _normalize_trace_annotation_tags(tags)
+    if not normalized_note and not normalized_tags:
+        raise TrackioAPIError("an annotation requires a note or at least one tag")
+    try:
+        return SQLiteStorage.create_trace_annotation(
+            project=project,
+            trace_id=trace_id,
+            message_index=message_index,
+            content_target=content_target,
+            start_offset=start_offset,
+            end_offset=end_offset,
+            selected_text=selected_text,
+            prefix=prefix,
+            suffix=suffix,
+            note=normalized_note,
+            tags=normalized_tags,
+        )
+    except ValueError as e:
+        raise TrackioAPIError(str(e)) from e
+
+
+def update_trace_annotation(
+    request: Request,
+    project: str,
+    annotation_id: str,
+    note: str = "",
+    tags: list[str] | None = None,
+) -> dict[str, Any]:
+    assert_can_mutate_trace_annotations(request)
+    project = _validate_project_name(project)
+    if not isinstance(annotation_id, str) or not annotation_id:
+        raise TrackioAPIError("annotation_id must be a non-empty string")
+    normalized_note = _normalize_trace_annotation_note(note)
+    normalized_tags = _normalize_trace_annotation_tags(tags)
+    if not normalized_note and not normalized_tags:
+        raise TrackioAPIError("an annotation requires a note or at least one tag")
+    annotation = SQLiteStorage.update_trace_annotation(
+        project, annotation_id, normalized_note, normalized_tags
+    )
+    if annotation is None:
+        raise TrackioAPIError(f"Trace annotation '{annotation_id}' does not exist.")
+    return annotation
+
+
+def delete_trace_annotation(request: Request, project: str, annotation_id: str) -> bool:
+    assert_can_mutate_trace_annotations(request)
+    project = _validate_project_name(project)
+    if not isinstance(annotation_id, str) or not annotation_id:
+        raise TrackioAPIError("annotation_id must be a non-empty string")
+    return SQLiteStorage.delete_trace_annotation(project, annotation_id)
 
 
 def query_project(project: str, query: str) -> dict[str, Any]:
@@ -1309,6 +1514,11 @@ def _api_registry() -> dict[str, Any]:
         "get_logs_batch": get_logs_batch,
         "get_traces": get_traces,
         "get_trace_steps": get_trace_steps,
+        "get_trace_annotations": get_trace_annotations,
+        "get_trace_annotation_tags": get_trace_annotation_tags,
+        "create_trace_annotation": create_trace_annotation,
+        "update_trace_annotation": update_trace_annotation,
+        "delete_trace_annotation": delete_trace_annotation,
         "query_project": query_project,
         "get_settings": get_settings,
         "get_project_files": get_project_files,

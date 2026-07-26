@@ -360,6 +360,22 @@ class SQLiteStorage:
     _current_scheduler: CommitScheduler | DummyCommitScheduler | None = None
     _scheduler_lock = Lock()
 
+    _TRACE_ANNOTATION_COLUMNS = [
+        "id",
+        "trace_id",
+        "message_index",
+        "content_target",
+        "start_offset",
+        "end_offset",
+        "selected_text",
+        "prefix",
+        "suffix",
+        "note",
+        "tags",
+        "created_at",
+        "updated_at",
+    ]
+
     _ARTIFACT_PARQUET_TABLES: dict[str, list[str]] = {
         "artifacts": ["id", "name", "type", "description", "created_at"],
         "artifact_versions": [
@@ -449,6 +465,7 @@ class SQLiteStorage:
                 "system",
                 "configs",
                 "traces",
+                "trace_annotations",
                 *SQLiteStorage._ARTIFACT_PARQUET_TABLES,
             )
         )
@@ -462,6 +479,51 @@ class SQLiteStorage:
                     f"collides with the parquet sidecar files trackio writes for a "
                     f"project named {sibling!r}. Choose a different project name."
                 )
+
+    @staticmethod
+    def _create_trace_annotations_schema(cursor: sqlite3.Cursor) -> None:
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trace_annotations (
+                id TEXT PRIMARY KEY,
+                trace_id TEXT NOT NULL,
+                message_index INTEGER NOT NULL,
+                content_target TEXT NOT NULL,
+                start_offset INTEGER NOT NULL,
+                end_offset INTEGER NOT NULL,
+                selected_text TEXT NOT NULL,
+                prefix TEXT NOT NULL DEFAULT '',
+                suffix TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_trace_annotations_trace
+            ON trace_annotations(trace_id, message_index, content_target)
+            """
+        )
+        cursor.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_trace_annotations_updated
+            ON trace_annotations(updated_at)
+            """
+        )
+
+    @staticmethod
+    def _ensure_trace_annotations_schema(project: str) -> Path | None:
+        db_path = SQLiteStorage.get_project_db_path(project)
+        if not db_path.exists():
+            return None
+        with SQLiteStorage._get_process_lock(project):
+            with SQLiteStorage._get_connection(db_path) as conn:
+                SQLiteStorage._create_trace_annotations_schema(conn.cursor())
+                conn.commit()
+        return db_path
 
     @staticmethod
     def init_db(project: str) -> Path:
@@ -529,6 +591,8 @@ class SQLiteStorage:
                     )
                     """
                 )
+
+                SQLiteStorage._create_trace_annotations_schema(cursor)
 
                 cursor.execute(
                     """
@@ -1137,6 +1201,14 @@ class SQLiteStorage:
                     TRACKIO_DIR / (db_path.stem + "_traces.parquet"),
                     SQLiteStorage._normalize_trace_rows_for_parquet(trace_rows),
                 )
+            annotation_rows = SQLiteStorage._read_table_rows(
+                db_path, "trace_annotations"
+            )
+            if annotation_rows:
+                SQLiteStorage._write_parquet_rows(
+                    TRACKIO_DIR / (db_path.stem + "_trace_annotations.parquet"),
+                    annotation_rows,
+                )
             db_mtime_ns = _sqlite_db_invalidation_mtime_ns(db_path)
             for table in SQLiteStorage._ARTIFACT_PARQUET_TABLES:
                 parquet_path = TRACKIO_DIR / f"{db_path.stem}_{table}.parquet"
@@ -1187,6 +1259,12 @@ class SQLiteStorage:
             SQLiteStorage._write_parquet_rows(
                 aux_dir / "traces.parquet",
                 SQLiteStorage._normalize_trace_rows_for_parquet(trace_rows),
+            )
+
+        annotation_rows = SQLiteStorage._read_table_rows(db_path, "trace_annotations")
+        if annotation_rows:
+            SQLiteStorage._write_parquet_rows(
+                aux_dir / "trace_annotations.parquet", annotation_rows
             )
 
         configs_rows = SQLiteStorage._read_table_rows(db_path, "configs")
@@ -1280,6 +1358,7 @@ class SQLiteStorage:
             "_system.parquet",
             "_configs.parquet",
             "_traces.parquet",
+            "_trace_annotations.parquet",
         ]
         suffixes += [
             f"_{table}.parquet" for table in SQLiteStorage._ARTIFACT_PARQUET_TABLES
@@ -1320,6 +1399,7 @@ class SQLiteStorage:
             and not f.endswith("_system.parquet")
             and not f.endswith("_configs.parquet")
             and not f.endswith("_traces.parquet")
+            and not f.endswith("_trace_annotations.parquet")
             and _artifact_sidecar(f) is None
         ]
         imported_projects = {Path(name).stem for name in parquet_names}
@@ -1453,6 +1533,26 @@ class SQLiteStorage:
                 ],
             )
 
+        annotation_parquet_names = [
+            f for f in all_paths if f.endswith("_trace_annotations.parquet")
+        ]
+        for pq_name in annotation_parquet_names:
+            parquet_path = TRACKIO_DIR / pq_name
+            db_name = pq_name.replace("_trace_annotations.parquet", DB_EXT)
+            db_path = TRACKIO_DIR / db_name
+            project_name = db_path.stem
+            if project_name not in imported_projects and not db_path.exists():
+                continue
+
+            rows = SQLiteStorage._read_parquet_rows(parquet_path)
+            SQLiteStorage.init_db(project_name)
+            SQLiteStorage._replace_table_rows(
+                db_path,
+                "trace_annotations",
+                rows,
+                SQLiteStorage._TRACE_ANNOTATION_COLUMNS,
+            )
+
         for pq_name in all_paths:
             sidecar = _artifact_sidecar(pq_name)
             if sidecar is None:
@@ -1489,6 +1589,7 @@ class SQLiteStorage:
                         "*_system.parquet",
                         "*_configs.parquet",
                         "*_traces.parquet",
+                        "*_trace_annotations.parquet",
                         "aux/*.parquet",
                         "media/**/*",
                     ],
@@ -2702,6 +2803,182 @@ class SQLiteStorage:
         return {"total": total, "steps": steps}
 
     @staticmethod
+    def _trace_annotation_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        tags = orjson.loads(row["tags"])
+        return {
+            "id": row["id"],
+            "trace_id": row["trace_id"],
+            "message_index": row["message_index"],
+            "content_target": row["content_target"],
+            "start_offset": row["start_offset"],
+            "end_offset": row["end_offset"],
+            "selected_text": row["selected_text"],
+            "prefix": row["prefix"],
+            "suffix": row["suffix"],
+            "note": row["note"],
+            "tags": tags if isinstance(tags, list) else [],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def get_trace_annotations(
+        project: str, trace_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        if not trace_ids:
+            return []
+        db_path = SQLiteStorage._ensure_trace_annotations_schema(project)
+        if db_path is None:
+            return []
+        placeholders = ", ".join("?" for _ in trace_ids)
+        with SQLiteStorage._get_connection(db_path) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {", ".join(SQLiteStorage._TRACE_ANNOTATION_COLUMNS)}
+                FROM trace_annotations
+                WHERE trace_id IN ({placeholders})
+                ORDER BY created_at ASC, id ASC
+                """,
+                trace_ids,
+            ).fetchall()
+        return [SQLiteStorage._trace_annotation_from_row(row) for row in rows]
+
+    @staticmethod
+    def get_trace_annotation_tags(project: str) -> list[dict[str, Any]]:
+        db_path = SQLiteStorage._ensure_trace_annotations_schema(project)
+        if db_path is None:
+            return []
+        with SQLiteStorage._get_connection(db_path) as conn:
+            rows = conn.execute("SELECT tags FROM trace_annotations").fetchall()
+        counts: dict[str, int] = {}
+        labels: dict[str, str] = {}
+        for row in rows:
+            tags = orjson.loads(row["tags"])
+            if not isinstance(tags, list):
+                continue
+            for tag in tags:
+                if not isinstance(tag, str):
+                    continue
+                key = tag.casefold()
+                labels.setdefault(key, tag)
+                counts[key] = counts.get(key, 0) + 1
+        return [
+            {"tag": labels[key], "count": counts[key]}
+            for key in sorted(counts, key=lambda item: labels[item].casefold())
+        ]
+
+    @staticmethod
+    def create_trace_annotation(
+        project: str,
+        trace_id: str,
+        message_index: int,
+        content_target: str,
+        start_offset: int,
+        end_offset: int,
+        selected_text: str,
+        prefix: str,
+        suffix: str,
+        note: str,
+        tags: list[str],
+    ) -> dict[str, Any]:
+        db_path = SQLiteStorage.init_db(project)
+        annotation_id = uuid.uuid4().hex
+        now = datetime.now(timezone.utc).isoformat()
+        with SQLiteStorage._get_process_lock(project):
+            with SQLiteStorage._get_connection(db_path) as conn:
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM traces WHERE id = ? LIMIT 1", (trace_id,)
+                    ).fetchone()
+                    is None
+                ):
+                    raise ValueError(f"Trace '{trace_id}' does not exist.")
+                conn.execute(
+                    """
+                    INSERT INTO trace_annotations
+                    (id, trace_id, message_index, content_target, start_offset,
+                     end_offset, selected_text, prefix, suffix, note, tags,
+                     created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        annotation_id,
+                        trace_id,
+                        message_index,
+                        content_target,
+                        start_offset,
+                        end_offset,
+                        selected_text,
+                        prefix,
+                        suffix,
+                        note,
+                        orjson.dumps(tags).decode("utf-8"),
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute(
+                    f"""
+                    SELECT {", ".join(SQLiteStorage._TRACE_ANNOTATION_COLUMNS)}
+                    FROM trace_annotations WHERE id = ?
+                    """,
+                    (annotation_id,),
+                ).fetchone()
+                conn.commit()
+        return SQLiteStorage._trace_annotation_from_row(row)
+
+    @staticmethod
+    def update_trace_annotation(
+        project: str,
+        annotation_id: str,
+        note: str,
+        tags: list[str],
+    ) -> dict[str, Any] | None:
+        db_path = SQLiteStorage._ensure_trace_annotations_schema(project)
+        if db_path is None:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        with SQLiteStorage._get_process_lock(project):
+            with SQLiteStorage._get_connection(db_path) as conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE trace_annotations
+                    SET note = ?, tags = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        note,
+                        orjson.dumps(tags).decode("utf-8"),
+                        now,
+                        annotation_id,
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    return None
+                row = conn.execute(
+                    f"""
+                    SELECT {", ".join(SQLiteStorage._TRACE_ANNOTATION_COLUMNS)}
+                    FROM trace_annotations WHERE id = ?
+                    """,
+                    (annotation_id,),
+                ).fetchone()
+                conn.commit()
+        return SQLiteStorage._trace_annotation_from_row(row)
+
+    @staticmethod
+    def delete_trace_annotation(project: str, annotation_id: str) -> bool:
+        db_path = SQLiteStorage._ensure_trace_annotations_schema(project)
+        if db_path is None:
+            return False
+        with SQLiteStorage._get_process_lock(project):
+            with SQLiteStorage._get_connection(db_path) as conn:
+                cursor = conn.execute(
+                    "DELETE FROM trace_annotations WHERE id = ?", (annotation_id,)
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+
+    @staticmethod
     def load_from_dataset():
         """Hydrate the local trackio dir from the configured remote.
 
@@ -3116,6 +3393,7 @@ class SQLiteStorage:
         with SQLiteStorage._get_process_lock(project):
             with SQLiteStorage._get_connection(db_path) as conn:
                 cursor = conn.cursor()
+                SQLiteStorage._create_trace_annotations_schema(cursor)
                 try:
                     run_identity = SQLiteStorage._resolve_run_identity(
                         conn, run_name=run, run_id=run_id
@@ -3157,6 +3435,16 @@ class SQLiteStorage:
                             conn, run_name=run, run_id=run_id, table="traces"
                         )
                         if trace_identity is not None:
+                            cursor.execute(
+                                f"""
+                                DELETE FROM trace_annotations
+                                WHERE trace_id IN (
+                                    SELECT id FROM traces
+                                    WHERE {trace_identity[0]} = ?
+                                )
+                                """,
+                                (trace_identity[1],),
+                            )
                             cursor.execute(
                                 f"DELETE FROM traces WHERE {trace_identity[0]} = ?",
                                 (trace_identity[1],),
@@ -3494,6 +3782,7 @@ class SQLiteStorage:
             with SQLiteStorage._get_process_lock(new_project):
                 with SQLiteStorage._get_connection(source_db_path) as source_conn:
                     source_cursor = source_conn.cursor()
+                    SQLiteStorage._create_trace_annotations_schema(source_cursor)
 
                     metrics_has_run_id = SQLiteStorage._supports_run_ids(
                         source_conn, "metrics"
@@ -3592,6 +3881,20 @@ class SQLiteStorage:
                             trace_rows = source_cursor.fetchall()
                         except sqlite3.OperationalError:
                             trace_rows = []
+
+                    annotation_rows = []
+                    if trace_rows:
+                        trace_ids = [row["id"] for row in trace_rows]
+                        placeholders = ", ".join("?" for _ in trace_ids)
+                        source_cursor.execute(
+                            f"""
+                            SELECT {", ".join(SQLiteStorage._TRACE_ANNOTATION_COLUMNS)}
+                            FROM trace_annotations
+                            WHERE trace_id IN ({placeholders})
+                            """,
+                            trace_ids,
+                        )
+                        annotation_rows = source_cursor.fetchall()
 
                     if (
                         not metrics_rows
@@ -3843,6 +4146,25 @@ class SQLiteStorage:
                             except sqlite3.OperationalError:
                                 pass
 
+                        if annotation_rows:
+                            placeholders = ", ".join(
+                                "?" for _ in SQLiteStorage._TRACE_ANNOTATION_COLUMNS
+                            )
+                            target_cursor.executemany(
+                                f"""
+                                INSERT OR IGNORE INTO trace_annotations
+                                ({", ".join(SQLiteStorage._TRACE_ANNOTATION_COLUMNS)})
+                                VALUES ({placeholders})
+                                """,
+                                [
+                                    [
+                                        row[column]
+                                        for column in SQLiteStorage._TRACE_ANNOTATION_COLUMNS
+                                    ]
+                                    for row in annotation_rows
+                                ],
+                            )
+
                         target_conn.commit()
 
                         SQLiteStorage._move_media_dir(
@@ -3881,6 +4203,16 @@ class SQLiteStorage:
                         if traces_identity is not None:
                             try:
                                 traces_col, traces_val = traces_identity
+                                source_cursor.execute(
+                                    f"""
+                                    DELETE FROM trace_annotations
+                                    WHERE trace_id IN (
+                                        SELECT id FROM traces
+                                        WHERE {traces_col} = ?
+                                    )
+                                    """,
+                                    (traces_val,),
+                                )
                                 source_cursor.execute(
                                     f"DELETE FROM traces WHERE {traces_col} = ?",
                                     (traces_val,),

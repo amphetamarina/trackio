@@ -1,8 +1,10 @@
 import os
 
 import pytest
+from starlette.testclient import TestClient
 
-from trackio import Run, Trace
+from trackio import Run, Trace, server
+from trackio.asgi_app import create_trackio_starlette_app
 from trackio.media import TrackioImage
 from trackio.sqlite_storage import SQLiteStorage
 
@@ -142,3 +144,197 @@ def test_trace_export_import_roundtrip(temp_dir):
 
     after = SQLiteStorage.get_traces("proj", "trace-run")
     assert after == before
+
+
+def test_trace_annotation_crud_and_export_roundtrip(temp_dir):
+    run = Run(url=None, project="proj", client=None, name="trace-run", space_id=None)
+    run.log(
+        {
+            "conversation": Trace(
+                messages=[
+                    {"role": "user", "content": "Review this answer"},
+                    {"role": "assistant", "content": "This needs evidence."},
+                ]
+            )
+        }
+    )
+    run.finish()
+    trace_id = SQLiteStorage.get_traces("proj", "trace-run")[0]["id"]
+
+    created = SQLiteStorage.create_trace_annotation(
+        project="proj",
+        trace_id=trace_id,
+        message_index=1,
+        content_target="content",
+        start_offset=5,
+        end_offset=10,
+        selected_text="needs",
+        prefix="This ",
+        suffix=" evidence.",
+        note="Verify this claim",
+        tags=["review", "evidence"],
+    )
+
+    assert created["trace_id"] == trace_id
+    assert created["tags"] == ["review", "evidence"]
+    assert SQLiteStorage.get_trace_annotations("proj", [trace_id]) == [created]
+    assert SQLiteStorage.get_trace_annotation_tags("proj") == [
+        {"tag": "evidence", "count": 1},
+        {"tag": "review", "count": 1},
+    ]
+
+    updated = SQLiteStorage.update_trace_annotation(
+        "proj", created["id"], "Confirmed issue", ["review", "bug"]
+    )
+    assert updated is not None
+    assert updated["note"] == "Confirmed issue"
+    assert updated["tags"] == ["review", "bug"]
+
+    db_path = SQLiteStorage.get_project_db_path("proj")
+    SQLiteStorage._dataset_import_attempted = True
+    SQLiteStorage.export_to_parquet()
+    os.unlink(db_path)
+    SQLiteStorage.import_from_parquet()
+
+    restored = SQLiteStorage.get_trace_annotations("proj", [trace_id])
+    assert len(restored) == 1
+    assert restored[0]["note"] == "Confirmed issue"
+    assert restored[0]["selected_text"] == "needs"
+    assert SQLiteStorage.delete_trace_annotation("proj", created["id"])
+    assert SQLiteStorage.get_trace_annotations("proj", [trace_id]) == []
+
+
+def test_trace_annotation_api_requires_write_access(temp_dir):
+    run = Run(url=None, project="proj", client=None, name="trace-run", space_id=None)
+    run.log(
+        {
+            "conversation": Trace(
+                messages=[
+                    {"role": "user", "content": "Question"},
+                    {"role": "assistant", "content": "Answer"},
+                ]
+            )
+        }
+    )
+    run.finish()
+    trace_id = SQLiteStorage.get_traces("proj", "trace-run")[0]["id"]
+    app = create_trackio_starlette_app([], server._api_registry())
+    client = TestClient(app)
+    payload = {
+        "project": "proj",
+        "trace_id": trace_id,
+        "message_index": 1,
+        "content_target": "content",
+        "start_offset": 0,
+        "end_offset": 6,
+        "selected_text": "Answer",
+        "prefix": "",
+        "suffix": "",
+        "note": "Check this",
+        "tags": ["review", "Review"],
+    }
+
+    denied = client.post("/api/create_trace_annotation", json=payload)
+    assert denied.status_code == 400
+    assert "write_token" in denied.json()["error"]
+
+    headers = {"x-trackio-write-token": server.write_token}
+    response = client.post(
+        "/api/create_trace_annotation", json=payload, headers=headers
+    )
+    assert response.status_code == 200
+    created = response.json()["data"]
+    assert created["tags"] == ["review"]
+
+    annotations = client.post(
+        "/api/get_trace_annotations",
+        json={"project": "proj", "trace_ids": [trace_id]},
+    )
+    assert annotations.status_code == 200
+    assert annotations.json()["data"] == [created]
+
+    updated = client.post(
+        "/api/update_trace_annotation",
+        json={
+            "project": "proj",
+            "annotation_id": created["id"],
+            "note": "Updated",
+            "tags": ["important"],
+        },
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["data"]["note"] == "Updated"
+
+    deleted = client.post(
+        "/api/delete_trace_annotation",
+        json={"project": "proj", "annotation_id": created["id"]},
+        headers=headers,
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["data"] is True
+
+
+def test_deleting_run_deletes_trace_annotations(temp_dir):
+    run = Run(url=None, project="proj", client=None, name="trace-run", space_id=None)
+    run.log(
+        {
+            "conversation": Trace(
+                messages=[
+                    {"role": "user", "content": "Question"},
+                    {"role": "assistant", "content": "Answer"},
+                ]
+            )
+        }
+    )
+    run.finish()
+    trace_id = SQLiteStorage.get_traces("proj", "trace-run")[0]["id"]
+    SQLiteStorage.create_trace_annotation(
+        project="proj",
+        trace_id=trace_id,
+        message_index=1,
+        content_target="content",
+        start_offset=0,
+        end_offset=6,
+        selected_text="Answer",
+        prefix="",
+        suffix="",
+        note="Review",
+        tags=[],
+    )
+
+    assert SQLiteStorage.delete_run("proj", "trace-run")
+    assert SQLiteStorage.get_trace_annotations("proj", [trace_id]) == []
+
+
+def test_moving_run_preserves_trace_annotations(temp_dir):
+    run = Run(url=None, project="source", client=None, name="trace-run", space_id=None)
+    run.log(
+        {
+            "conversation": Trace(
+                messages=[
+                    {"role": "user", "content": "Question"},
+                    {"role": "assistant", "content": "Answer"},
+                ]
+            )
+        }
+    )
+    run.finish()
+    trace_id = SQLiteStorage.get_traces("source", "trace-run")[0]["id"]
+    created = SQLiteStorage.create_trace_annotation(
+        project="source",
+        trace_id=trace_id,
+        message_index=1,
+        content_target="content",
+        start_offset=0,
+        end_offset=6,
+        selected_text="Answer",
+        prefix="",
+        suffix="",
+        note="Review",
+        tags=["important"],
+    )
+
+    assert SQLiteStorage.move_run("source", "trace-run", "target")
+    assert SQLiteStorage.get_trace_annotations("source", [trace_id]) == []
+    assert SQLiteStorage.get_trace_annotations("target", [trace_id]) == [created]
