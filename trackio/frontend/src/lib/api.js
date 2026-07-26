@@ -123,6 +123,62 @@ export async function getTraceSteps(project, run) {
   return await callApi("/get_trace_steps", params);
 }
 
+export async function getTraceAnnotations(project, traceIds) {
+  if (await isStaticMode()) {
+    return staticApi.getTraceAnnotations(project, traceIds);
+  }
+  return await callApi("/get_trace_annotations", {
+    project,
+    trace_ids: traceIds,
+  });
+}
+
+export async function getTraceAnnotationTags(project) {
+  if (await isStaticMode()) return staticApi.getTraceAnnotationTags(project);
+  return await callApi("/get_trace_annotation_tags", { project });
+}
+
+export async function createTraceAnnotation(project, annotation) {
+  if (await isStaticMode()) {
+    return staticApi.createTraceAnnotation(project, annotation);
+  }
+  return await callApi("/create_trace_annotation", {
+    project,
+    trace_id: annotation.traceId,
+    message_index: annotation.messageIndex,
+    content_target: annotation.contentTarget,
+    start_offset: annotation.startOffset,
+    end_offset: annotation.endOffset,
+    selected_text: annotation.selectedText,
+    prefix: annotation.prefix,
+    suffix: annotation.suffix,
+    note: annotation.note,
+    tags: annotation.tags,
+  });
+}
+
+export async function updateTraceAnnotation(project, annotationId, note, tags) {
+  if (await isStaticMode()) {
+    return staticApi.updateTraceAnnotation(project, annotationId, note, tags);
+  }
+  return await callApi("/update_trace_annotation", {
+    project,
+    annotation_id: annotationId,
+    note,
+    tags,
+  });
+}
+
+export async function deleteTraceAnnotation(project, annotationId) {
+  if (await isStaticMode()) {
+    return staticApi.deleteTraceAnnotation(project, annotationId);
+  }
+  return await callApi("/delete_trace_annotation", {
+    project,
+    annotation_id: annotationId,
+  });
+}
+
 export async function getProjectSummary(project) {
   if (await isStaticMode()) return staticApi.getProjectSummary(project);
   return await callApi("/get_project_summary", { project });

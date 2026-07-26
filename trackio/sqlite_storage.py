@@ -2691,8 +2691,8 @@ class SQLiteStorage:
             except (TypeError, ValueError):
                 limit = None
 
-        db_path = SQLiteStorage.get_project_db_path(project)
-        if not db_path.exists():
+        db_path = SQLiteStorage._ensure_trace_annotations_schema(project)
+        if db_path is None:
             return []
 
         order_by = {
@@ -2710,19 +2710,36 @@ class SQLiteStorage:
                 if run_identity is None:
                     return []
 
-                where = [f"{run_identity[0]} = ?"]
+                where = [f"traces.{run_identity[0]} = ?"]
                 params: list[Any] = [run_identity[1]]
                 if step is not None:
-                    where.append("step = ?")
+                    where.append("traces.step = ?")
                     params.append(step)
                 if search:
                     needle = search.strip().lower()
                     if needle:
-                        where.append("search_text LIKE ?")
-                        params.append(f"%{needle}%")
+                        where.append(
+                            """
+                            (traces.search_text LIKE ? OR EXISTS (
+                                SELECT 1 FROM trace_annotations
+                                WHERE trace_annotations.trace_id = traces.id
+                                AND LOWER(
+                                    trace_annotations.selected_text || ' ' ||
+                                    trace_annotations.note || ' ' ||
+                                    trace_annotations.tags
+                                ) LIKE ?
+                            ))
+                            """
+                        )
+                        params.extend([f"%{needle}%", f"%{needle}%"])
 
                 query = f"""
-                    SELECT id, key, trace_index, run_name, run_id, step, timestamp, messages, metadata
+                    SELECT traces.id, traces.key, traces.trace_index,
+                           traces.run_name, traces.run_id, traces.step,
+                           traces.timestamp, traces.messages, traces.metadata,
+                           (SELECT COUNT(*) FROM trace_annotations
+                            WHERE trace_annotations.trace_id = traces.id)
+                           AS annotation_count
                     FROM traces
                     WHERE {" AND ".join(where)}
                     ORDER BY {order_by}
@@ -2755,6 +2772,7 @@ class SQLiteStorage:
                 "timestamp": row["timestamp"],
                 "messages": deserialize_values(orjson.loads(row["messages"])),
                 "metadata": deserialize_values(orjson.loads(row["metadata"])),
+                "annotation_count": row["annotation_count"],
             }
             for row in rows
         ]

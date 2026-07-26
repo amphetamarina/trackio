@@ -5,6 +5,7 @@ let metricsData = null;
 let systemData = null;
 let configsData = null;
 let tracesData = null;
+let traceAnnotationsData = null;
 let runsData = null;
 let settingsData = null;
 let fileListData = null;
@@ -56,6 +57,14 @@ async function getTracesData() {
   if (tracesData) return tracesData;
   tracesData = await readParquet(resolveUrl("aux/traces.parquet"));
   return tracesData;
+}
+
+async function getTraceAnnotationsData() {
+  if (traceAnnotationsData) return traceAnnotationsData;
+  traceAnnotationsData = await readParquet(
+    resolveUrl("aux/trace_annotations.parquet"),
+  ).catch(() => []);
+  return traceAnnotationsData;
 }
 
 async function getRunsJson() {
@@ -312,8 +321,18 @@ export async function getTraceSteps(_project, run) {
 
 export async function getTraces(_project, run, options = {}) {
   const normalizedRun = normalizeRun(run);
-  const raw = await getTracesData();
+  const [raw, annotationRows] = await Promise.all([
+    getTracesData(),
+    getTraceAnnotationsData(),
+  ]);
+  const annotationsByTrace = new Map();
+  annotationRows.forEach((annotation) => {
+    const entries = annotationsByTrace.get(annotation.trace_id) || [];
+    entries.push(annotation);
+    annotationsByTrace.set(annotation.trace_id, entries);
+  });
   const traces = raw.filter((r) => matchesRun(r, run)).map((row) => {
+    const traceAnnotations = annotationsByTrace.get(row.id) || [];
     const trace = {
       id: row.id,
       key: row.key,
@@ -324,8 +343,19 @@ export async function getTraces(_project, run, options = {}) {
       timestamp: row.timestamp,
       messages: parseTraceJsonField(row.messages, []),
       metadata: parseTraceJsonField(row.metadata, {}),
+      annotation_count: traceAnnotations.length,
     };
-    trace._search_text = (row.search_text || `${trace.id} ${trace.key} ${flattenTraceSearchText(trace)}`).toLowerCase();
+    const annotationText = traceAnnotations
+      .map((annotation) =>
+        [annotation.selected_text, annotation.note, annotation.tags]
+          .filter(Boolean)
+          .join(" "),
+      )
+      .join(" ");
+    const baseSearch =
+      row.search_text ||
+      `${trace.id} ${trace.key} ${flattenTraceSearchText(trace)}`;
+    trace._search_text = `${baseSearch} ${annotationText}`.toLowerCase();
     return trace;
   });
 
@@ -346,6 +376,58 @@ export async function getTraces(_project, run, options = {}) {
   }
 
   return filtered.map(({ _search_text, ...trace }) => trace);
+}
+
+function parseAnnotationTags(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== "string" || !value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function getTraceAnnotations(_project, traceIds) {
+  const wanted = new Set(traceIds);
+  const rows = await getTraceAnnotationsData();
+  return rows
+    .filter((row) => wanted.has(row.trace_id))
+    .map((row) => ({ ...row, tags: parseAnnotationTags(row.tags) }))
+    .sort((left, right) =>
+      String(left.created_at || "").localeCompare(
+        String(right.created_at || ""),
+      ),
+    );
+}
+
+export async function getTraceAnnotationTags() {
+  const rows = await getTraceAnnotationsData();
+  const counts = new Map();
+  const labels = new Map();
+  rows.forEach((row) => {
+    parseAnnotationTags(row.tags).forEach((tag) => {
+      const key = tag.toLocaleLowerCase();
+      labels.set(key, labels.get(key) || tag);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    });
+  });
+  return [...counts]
+    .map(([key, count]) => ({ tag: labels.get(key), count }))
+    .sort((left, right) => left.tag.localeCompare(right.tag));
+}
+
+export async function createTraceAnnotation() {
+  throw new Error("Annotations are read-only in static mode");
+}
+
+export async function updateTraceAnnotation() {
+  throw new Error("Annotations are read-only in static mode");
+}
+
+export async function deleteTraceAnnotation() {
+  throw new Error("Annotations are read-only in static mode");
 }
 
 export async function getProjectSummary() {

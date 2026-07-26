@@ -178,6 +178,9 @@ def test_trace_annotation_crud_and_export_roundtrip(temp_dir):
     assert created["trace_id"] == trace_id
     assert created["tags"] == ["review", "evidence"]
     assert SQLiteStorage.get_trace_annotations("proj", [trace_id]) == [created]
+    annotated_traces = SQLiteStorage.get_traces("proj", "trace-run", search="evidence")
+    assert len(annotated_traces) == 1
+    assert annotated_traces[0]["annotation_count"] == 1
     assert SQLiteStorage.get_trace_annotation_tags("proj") == [
         {"tag": "evidence", "count": 1},
         {"tag": "review", "count": 1},

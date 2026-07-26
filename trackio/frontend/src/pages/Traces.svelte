@@ -1,10 +1,27 @@
 <script>
   import LoadingTrackio from "../components/LoadingTrackio.svelte";
-  import { getMediaUrl, getTraces, getTraceSteps } from "../lib/api.js";
+  import TraceMessage from "../components/TraceMessage.svelte";
+  import TraceToolCard from "../components/TraceToolCard.svelte";
+  import {
+    createTraceAnnotation,
+    deleteTraceAnnotation,
+    getTraceAnnotations,
+    getTraceAnnotationTags,
+    getTraces,
+    getTraceSteps,
+    updateTraceAnnotation,
+  } from "../lib/api.js";
+  import {
+    annotationColor,
+    buildTraceTimeline,
+    finalAssistantText,
+    textFromContent,
+  } from "../lib/traceUtils.js";
 
   let {
     project = null,
     selectedRuns = [],
+    mutationAllowed = false,
   } = $props();
 
   const PAGE_SIZE = 50;
@@ -14,44 +31,56 @@
   let sortBy = $state("request_time_desc");
   let stepFilter = $state("all");
   let page = $state(0);
-  let expandedTraceId = $state(null);
+  let selectedTraceId = $state(null);
+  let deepLinkedTraceId = $state(null);
   let traces = $state([]);
+  let annotations = $state([]);
+  let availableTags = $state([]);
+  let selectedTag = $state(null);
   let availableSteps = $state([]);
   let totalCount = $state(0);
   let loadRequestId = 0;
   let summaryRequestId = 0;
+  let annotationEditor = $state(null);
+  let annotationSaving = $state(false);
+  let annotationError = $state("");
+  let annotationPanelOpen = $state(false);
 
   function runsKey(runs) {
-    return runs.map((r) => `${r.id || ""}:${r.name || ""}`).join("|");
+    return runs.map((run) => `${run.id || ""}:${run.name || ""}`).join("|");
   }
 
-  function textFromContent(content) {
-    if (typeof content === "string") return content;
-    if (Array.isArray(content)) {
-      return content
-        .map((part) => {
-          if (typeof part === "string") return part;
-          if (typeof part?.text === "string") return part.text;
-          if (typeof part?.content === "string") return part.content;
-          if (part?._type === "trackio.image" || part?.type === "image") return "[image]";
-          return "";
-        })
-        .filter(Boolean)
-        .join(" ");
-    }
-    if (typeof content?.text === "string") return content.text;
-    return "";
+  function syncTraceUrl(traceId) {
+    const url = new URL(window.location.href);
+    if (traceId) url.searchParams.set("trace", traceId);
+    else url.searchParams.delete("trace");
+    window.history.replaceState(window.history.state, "", url);
+  }
+
+  function selectTrace(traceId) {
+    selectedTraceId = traceId;
+    selectedTag = null;
+    annotationEditor = null;
+    annotationPanelOpen = false;
+    syncTraceUrl(traceId);
   }
 
   function normalizeTrace(trace, runLabel) {
     const messages = Array.isArray(trace.messages) ? trace.messages : [];
     const firstUser = messages.find((message) => message?.role === "user");
-    const firstAssistant = messages.find((message) => message?.role === "assistant");
+    const request = textFromContent(firstUser?.content) || "(no user message)";
+    const preview = finalAssistantText(messages) || "(no assistant response)";
+    const toolCount = messages.reduce(
+      (count, message) => count + (message?.tool_calls?.length || 0),
+      0,
+    );
     return {
       ...trace,
       run: trace.run || runLabel,
-      request: textFromContent(firstUser?.content) || "(no user message)",
-      preview: textFromContent(firstAssistant?.content) || "(no assistant response)",
+      request,
+      preview,
+      toolCount,
+      status: trace.metadata?.status || "complete",
     };
   }
 
@@ -63,10 +92,14 @@
         case "step_desc":
           return (right.step ?? 0) - (left.step ?? 0);
         case "request_time_asc":
-          return String(left.timestamp || "").localeCompare(String(right.timestamp || ""));
+          return String(left.timestamp || "").localeCompare(
+            String(right.timestamp || ""),
+          );
         case "request_time_desc":
         default:
-          return String(right.timestamp || "").localeCompare(String(left.timestamp || ""));
+          return String(right.timestamp || "").localeCompare(
+            String(left.timestamp || ""),
+          );
       }
     });
   }
@@ -93,7 +126,7 @@
       }
       availableSteps = [...merged.entries()]
         .map(([step, count]) => ({ step, count }))
-        .sort((a, b) => (a.step ?? 0) - (b.step ?? 0));
+        .sort((left, right) => (left.step ?? 0) - (right.step ?? 0));
       totalCount = total;
     } catch (error) {
       if (requestId !== summaryRequestId) return;
@@ -107,7 +140,8 @@
     const requestId = ++loadRequestId;
     if (!project || selectedRuns.length === 0) {
       traces = [];
-      expandedTraceId = null;
+      annotations = [];
+      selectedTraceId = null;
       return;
     }
 
@@ -118,7 +152,6 @@
       const isSingleRun = selectedRuns.length === 1;
       const perRunLimit = isSingleRun ? PAGE_SIZE : offset + PAGE_SIZE;
       const perRunOffset = isSingleRun ? offset : 0;
-
       const batches = await Promise.all(
         selectedRuns.map(async (run) => {
           const runTraces = await getTraces(project, run, {
@@ -133,21 +166,60 @@
       );
       if (requestId !== loadRequestId) return;
       let merged = mergeSortedTraces(batches.flat(), sort);
-      if (!isSingleRun) {
-        merged = merged.slice(offset, offset + PAGE_SIZE);
+      if (!isSingleRun) merged = merged.slice(offset, offset + PAGE_SIZE);
+      if (
+        deepLinkedTraceId &&
+        !merged.some((trace) => trace.id === deepLinkedTraceId)
+      ) {
+        const linkedBatches = await Promise.all(
+          selectedRuns.map(async (run) => {
+            const linkedTraces = await getTraces(project, run, {
+              search: deepLinkedTraceId,
+              sort,
+              limit: PAGE_SIZE,
+              offset: 0,
+            });
+            return linkedTraces.map((trace) => normalizeTrace(trace, run.name));
+          }),
+        );
+        if (requestId !== loadRequestId) return;
+        const linkedTrace = linkedBatches
+          .flat()
+          .find((trace) => trace.id === deepLinkedTraceId);
+        if (linkedTrace) merged = [linkedTrace, ...merged];
       }
       traces = merged;
-      if (!traces.find((trace) => trace.id === expandedTraceId)) {
-        expandedTraceId = null;
+      if (
+        deepLinkedTraceId &&
+        traces.some((trace) => trace.id === deepLinkedTraceId)
+      ) {
+        selectedTraceId = deepLinkedTraceId;
+      } else if (!traces.some((trace) => trace.id === selectedTraceId)) {
+        selectedTraceId = traces[0]?.id ?? null;
+        syncTraceUrl(selectedTraceId);
+      }
+      deepLinkedTraceId = null;
+      const traceIds = traces.map((trace) => trace.id);
+      const [nextAnnotations, nextTags] = await Promise.all([
+        getTraceAnnotations(project, traceIds),
+        getTraceAnnotationTags(project),
+      ]);
+      if (requestId !== loadRequestId) return;
+      annotations = nextAnnotations || [];
+      availableTags = nextTags || [];
+      if (
+        selectedTag &&
+        !availableTags.some((entry) => entry.tag === selectedTag)
+      ) {
+        selectedTag = null;
       }
     } catch (error) {
       if (requestId !== loadRequestId) return;
       console.error("Failed to load traces:", error);
       traces = [];
+      annotations = [];
     } finally {
-      if (requestId === loadRequestId) {
-        loading = false;
-      }
+      if (requestId === loadRequestId) loading = false;
     }
   }
 
@@ -162,8 +234,13 @@
       lastScopeKey = scopeKey;
       page = 0;
       stepFilter = "all";
-      expandedTraceId = null;
+      selectedTraceId = null;
       traces = [];
+      annotations = [];
+      annotationEditor = null;
+      deepLinkedTraceId = new URL(window.location.href).searchParams.get(
+        "trace",
+      );
       loadSummary();
     }
   });
@@ -172,8 +249,17 @@
     project;
     runsKey(selectedRuns);
     const trimmed = search.trim();
-    if (trimmed !== lastSearch || sortBy !== lastSort || stepFilter !== lastStep) {
-      if (lastSearch !== "" || trimmed !== "" || sortBy !== lastSort || stepFilter !== lastStep) {
+    if (
+      trimmed !== lastSearch ||
+      sortBy !== lastSort ||
+      stepFilter !== lastStep
+    ) {
+      if (
+        lastSearch !== "" ||
+        trimmed !== "" ||
+        sortBy !== lastSort ||
+        stepFilter !== lastStep
+      ) {
         page = 0;
       }
       lastSearch = trimmed;
@@ -187,81 +273,67 @@
     return () => clearTimeout(timeout);
   });
 
-  function toggleTrace(traceId) {
-    expandedTraceId = expandedTraceId === traceId ? null : traceId;
-  }
+  let selectedTrace = $derived(
+    traces.find((trace) => trace.id === selectedTraceId) ?? null,
+  );
+  let selectedAnnotations = $derived(
+    annotations.filter(
+      (annotation) => annotation.trace_id === selectedTraceId,
+    ),
+  );
+  let visibleAnnotations = $derived(
+    selectedTag
+      ? selectedAnnotations.filter((annotation) =>
+          annotation.tags?.includes(selectedTag),
+        )
+      : selectedAnnotations,
+  );
+  let selectedTagEntries = $derived.by(() => {
+    const counts = new Map();
+    selectedAnnotations.forEach((annotation) => {
+      annotation.tags?.forEach((tag) => {
+        counts.set(tag, (counts.get(tag) || 0) + 1);
+      });
+    });
+    return [...counts]
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((left, right) => left.tag.localeCompare(right.tag));
+  });
+  let selectedTimeline = $derived(
+    selectedTrace ? buildTraceTimeline(selectedTrace.messages || []) : [],
+  );
+  let activeTotal = $derived.by(() => {
+    if (stepFilter === "all") return totalCount;
+    const stepNum = Number(stepFilter);
+    const entry = availableSteps.find((item) => item.step === stepNum);
+    return entry?.count || 0;
+  });
+  let totalPages = $derived(
+    Math.max(1, Math.ceil(activeTotal / PAGE_SIZE)),
+  );
 
-  function handleRowKeydown(event, traceId) {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      toggleTrace(traceId);
-    }
+  function annotationCount(traceId) {
+    return annotations.filter((annotation) => annotation.trace_id === traceId)
+      .length;
   }
 
   function formatRelativeTime(timestamp) {
     if (!timestamp) return "—";
     const then = new Date(timestamp);
     if (Number.isNaN(then.getTime())) return timestamp;
-
-    const now = new Date();
-    const diffMs = now.getTime() - then.getTime();
-    const diffSeconds = Math.max(0, Math.round(diffMs / 1000));
-
-    if (diffSeconds < 5) return "just now";
-    if (diffSeconds < 60) return `${diffSeconds} sec ago`;
-
-    const diffMinutes = Math.round(diffSeconds / 60);
-    if (diffMinutes < 60) return `${diffMinutes} min ago`;
-
-    const diffHours = Math.round(diffMinutes / 60);
-    if (diffHours < 24) return `${diffHours} hr ago`;
-
-    const diffDays = Math.round(diffHours / 24);
-    if (diffDays < 7) return `${diffDays} day${diffDays === 1 ? "" : "s"} ago`;
-
-    const diffWeeks = Math.round(diffDays / 7);
-    if (diffWeeks < 5) return `${diffWeeks} wk ago`;
-
-    const diffMonths = Math.round(diffDays / 30);
-    if (diffMonths < 12) return `${diffMonths} mo ago`;
-
-    const diffYears = Math.round(diffDays / 365);
-    return `${diffYears} yr ago`;
-  }
-
-  function renderableParts(message) {
-    const content = message?.content;
-    if (typeof content === "string" || content == null) return [];
-    if (Array.isArray(content)) return content;
-    return [content];
-  }
-
-  function hasRenderableParts(message) {
-    return renderableParts(message).length > 0;
-  }
-
-  function isImagePart(part) {
-    return (
-      part?._type === "trackio.image" ||
-      part?.type === "image" ||
-      part?.type === "input_image" ||
-      part?.type === "image_url"
+    const diffSeconds = Math.max(
+      0,
+      Math.round((Date.now() - then.getTime()) / 1000),
     );
-  }
-
-  function imageSrc(part) {
-    if (part?.file_path) return getMediaUrl(part.file_path);
-    if (part?.image_url?.url) return part.image_url.url;
-    if (typeof part?.url === "string") return part.url;
-    return "";
-  }
-
-  function imageAlt(part) {
-    return part?.caption || part?.alt || "Trace image";
-  }
-
-  function longText(text) {
-    return typeof text === "string" && text.length > 500;
+    if (diffSeconds < 5) return "just now";
+    if (diffSeconds < 60) return `${diffSeconds}s ago`;
+    const minutes = Math.round(diffSeconds / 60);
+    if (minutes < 60) return `${minutes}m ago`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 24) return `${hours}h ago`;
+    const days = Math.round(hours / 24);
+    if (days < 30) return `${days}d ago`;
+    return then.toLocaleDateString();
   }
 
   function publicTraceId(id) {
@@ -270,58 +342,182 @@
     if (parts.length >= 4) {
       const logId = parts[1];
       const index = parts[parts.length - 1];
-      return index !== "" && !Number.isNaN(Number(index)) ? `${logId}:${index}` : logId;
+      return index !== "" && !Number.isNaN(Number(index))
+        ? `${logId}:${index}`
+        : logId;
     }
     return String(id);
   }
 
-  function traceHash(id) {
-    if (!id) return "";
-    const parts = String(id).split(":");
-    const source = parts.length >= 4 ? parts[1] || parts[0] : String(id);
-    return source.replace(/[^a-zA-Z0-9]/g, "").slice(0, 7) || source.slice(0, 7);
+  function shortRun(run) {
+    if (!run) return "—";
+    return run.length > 18 ? `${run.slice(0, 8)}…${run.slice(-6)}` : run;
   }
 
-  function traceIndex(id) {
-    if (!id) return null;
-    const parts = String(id).split(":");
-    if (parts.length >= 4) {
-      const last = parts[parts.length - 1];
-      if (last !== "" && !Number.isNaN(Number(last))) return last;
+  function editorPosition(rect) {
+    const width = 360;
+    const height = 330;
+    const left = Math.max(
+      12,
+      Math.min(rect.left, window.innerWidth - width - 12),
+    );
+    const below = rect.bottom + 10;
+    const top =
+      below + height < window.innerHeight
+        ? below
+        : Math.max(12, rect.top - height - 10);
+    return `left: ${left}px; top: ${top}px; width: ${width}px`;
+  }
+
+  function openSelectionEditor(selection) {
+    annotationError = "";
+    annotationEditor = {
+      mode: "create",
+      ...selection,
+      note: "",
+      tagsText: "",
+    };
+  }
+
+  function openAnnotationEditor(annotation, rect) {
+    window.getSelection()?.removeAllRanges();
+    annotationError = "";
+    annotationEditor = {
+      mode: "edit",
+      annotation,
+      rect,
+      note: annotation.note || "",
+      tagsText: (annotation.tags || []).join(", "),
+    };
+  }
+
+  function closeAnnotationEditor() {
+    annotationEditor = null;
+    annotationError = "";
+    window.getSelection()?.removeAllRanges();
+  }
+
+  function parseTags(value) {
+    const tags = [];
+    const seen = new Set();
+    value
+      .split(",")
+      .map((tag) => tag.trim())
+      .filter(Boolean)
+      .forEach((tag) => {
+        const key = tag.toLocaleLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        tags.push(tag);
+      });
+    return tags;
+  }
+
+  async function saveAnnotation() {
+    if (!annotationEditor || !selectedTrace || !mutationAllowed) return;
+    const note = annotationEditor.note.trim();
+    const tags = parseTags(annotationEditor.tagsText);
+    if (!note && !tags.length) {
+      annotationError = "Add a note or at least one tag.";
+      return;
     }
-    return null;
+    annotationSaving = true;
+    annotationError = "";
+    try {
+      if (annotationEditor.mode === "create") {
+        const created = await createTraceAnnotation(project, {
+          traceId: selectedTrace.id,
+          messageIndex: annotationEditor.messageIndex,
+          contentTarget: annotationEditor.contentTarget,
+          startOffset: annotationEditor.startOffset,
+          endOffset: annotationEditor.endOffset,
+          selectedText: annotationEditor.selectedText,
+          prefix: annotationEditor.prefix,
+          suffix: annotationEditor.suffix,
+          note,
+          tags,
+        });
+        annotations = [...annotations, created];
+      } else {
+        const updated = await updateTraceAnnotation(
+          project,
+          annotationEditor.annotation.id,
+          note,
+          tags,
+        );
+        annotations = annotations.map((annotation) =>
+          annotation.id === updated.id ? updated : annotation,
+        );
+      }
+      availableTags = await getTraceAnnotationTags(project);
+      closeAnnotationEditor();
+    } catch (error) {
+      annotationError = error?.message || "Failed to save annotation.";
+    } finally {
+      annotationSaving = false;
+    }
   }
 
+  async function removeAnnotation(annotation) {
+    if (!mutationAllowed || !annotation) return;
+    annotationSaving = true;
+    annotationError = "";
+    try {
+      await deleteTraceAnnotation(project, annotation.id);
+      annotations = annotations.filter((item) => item.id !== annotation.id);
+      availableTags = await getTraceAnnotationTags(project);
+      closeAnnotationEditor();
+    } catch (error) {
+      annotationError = error?.message || "Failed to delete annotation.";
+    } finally {
+      annotationSaving = false;
+    }
+  }
+
+  function focusAnnotation(annotation) {
+    const target = `${annotation.message_index}:${annotation.content_target}`;
+    const element = document.querySelector(
+      `[data-annotation-target="${CSS.escape(target)}"]`,
+    );
+    element?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  function gotoPrev() {
+    if (page > 0) page -= 1;
+  }
+
+  function gotoNext() {
+    if (page < totalPages - 1) page += 1;
+  }
+
+  async function copyTraceId() {
+    if (!selectedTrace) return;
+    await navigator.clipboard.writeText(publicTraceId(selectedTrace.id));
+  }
+
+  async function copyTraceLink() {
+    if (!selectedTrace) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("trace", selectedTrace.id);
+    await navigator.clipboard.writeText(url.toString());
+  }
+
+  function metadataEntries(trace) {
+    return Object.entries(trace?.metadata || {}).filter(
+      ([key]) => !["label", "status"].includes(key),
+    );
+  }
 
   function formatMetadataValue(value) {
     if (value == null) return "—";
-    if (typeof value === "string") return value;
-    if (typeof value === "number" || typeof value === "boolean") return String(value);
+    if (["string", "number", "boolean"].includes(typeof value)) {
+      return String(value);
+    }
     try {
       return JSON.stringify(value);
     } catch {
       return String(value);
     }
-  }
-
-  function metadataEntries(trace) {
-    return Object.entries(trace.metadata || {});
-  }
-
-  let activeTotal = $derived.by(() => {
-    if (stepFilter === "all") return totalCount;
-    const stepNum = Number(stepFilter);
-    const entry = availableSteps.find((s) => s.step === stepNum);
-    return entry ? entry.count * Math.max(1, selectedRuns.length) : 0;
-  });
-
-  let totalPages = $derived(Math.max(1, Math.ceil(activeTotal / PAGE_SIZE)));
-
-  function gotoPrev() {
-    if (page > 0) page -= 1;
-  }
-  function gotoNext() {
-    if (page < totalPages - 1) page += 1;
   }
 </script>
 
@@ -329,39 +525,42 @@
   {#if !project}
     <div class="empty-state">
       <h2>Select a project</h2>
-      <p>Pick a project to browse trace logs.</p>
+      <p>Pick a project to inspect agent traces.</p>
     </div>
   {:else if selectedRuns.length === 0}
     <div class="empty-state">
       <h2>No runs selected</h2>
-      <p>Select one or more runs in the sidebar to browse traces.</p>
+      <p>Select one or more runs in the sidebar to inspect their traces.</p>
     </div>
   {:else}
     <div class="toolbar">
       <div class="search-wrap">
-        <input type="text" bind:value={search} placeholder="Search traces by request" />
+        <input
+          type="search"
+          bind:value={search}
+          placeholder="Search messages, tools, metadata, and tags"
+          aria-label="Search traces"
+        />
       </div>
       <label class="filter-wrap">
-        <span>Step:</span>
+        <span>Turn</span>
         <select bind:value={stepFilter}>
-          <option value="all">All steps ({totalCount})</option>
+          <option value="all">All ({totalCount})</option>
           {#each availableSteps as entry}
-            <option value={String(entry.step)}>Step {entry.step} ({entry.count})</option>
+            <option value={String(entry.step)}>Turn {entry.step + 1} ({entry.count})</option>
           {/each}
         </select>
       </label>
       <label class="filter-wrap">
-        <span>Sort:</span>
+        <span>Sort</span>
         <select bind:value={sortBy}>
-          <option value="request_time_desc">Request time</option>
-          <option value="request_time_asc">Oldest first</option>
-          <option value="step_desc">Step descending</option>
-          <option value="step_asc">Step ascending</option>
+          <option value="request_time_desc">Newest</option>
+          <option value="request_time_asc">Oldest</option>
+          <option value="step_desc">Turn descending</option>
+          <option value="step_asc">Turn ascending</option>
         </select>
       </label>
-      <div class="count">
-        {activeTotal} trace{activeTotal === 1 ? "" : "s"}
-      </div>
+      <div class="count">{activeTotal} trace{activeTotal === 1 ? "" : "s"}</div>
     </div>
 
     {#if loading && traces.length === 0}
@@ -369,387 +568,841 @@
     {:else if traces.length === 0}
       <div class="empty-state">
         <h2>No traces match the current filters</h2>
-        <p>Try a different search query, step, or run selection.</p>
+        <p>Try a different search, turn, or run selection.</p>
       </div>
     {:else}
-      <div class="traces-table-wrap" class:dim={loading}>
-        <table class="traces-table">
-          <colgroup>
-            <col class="trace-id-col" />
-            <col class="request-col" />
-            <col class="run-col" />
-            <col class="step-col" />
-            <col class="request-time-col" />
-          </colgroup>
-          <thead>
-            <tr>
-              <th>Trace ID</th>
-              <th>Request</th>
-              <th>Run</th>
-              <th>Step</th>
-              <th>Request time</th>
-            </tr>
-          </thead>
-          <tbody>
+      <div class:dim={loading} class="trace-workspace">
+        <aside class="trace-list" aria-label="Trace list">
+          <div class="trace-list-scroll">
             {#each traces as trace (trace.id)}
-              <tr
-                class="trace-row"
-                role="button"
-                tabindex="0"
-                aria-expanded={expandedTraceId === trace.id}
-                onclick={() => toggleTrace(trace.id)}
-                onkeydown={(event) => handleRowKeydown(event, trace.id)}
+              <button
+                type="button"
+                class:active={trace.id === selectedTraceId}
+                class="trace-list-item"
+                onclick={() => selectTrace(trace.id)}
               >
-                <td class="trace-id-cell">
-                  <span class="trace-id-chip" title={publicTraceId(trace.id)}
-                    >{traceHash(trace.id)}{traceIndex(trace.id) !== null
-                      ? `:${traceIndex(trace.id)}`
-                      : ""}</span
-                  >
-                </td>
-                <td class="request-cell">
-                  <div class="request">{trace.request}</div>
-                  <div class="preview">{trace.preview}</div>
-                </td>
-                <td>{trace.run || "—"}</td>
-                <td>{trace.step ?? "—"}</td>
-                <td>{formatRelativeTime(trace.timestamp)}</td>
-              </tr>
-              {#if expandedTraceId === trace.id}
-                <tr class="expanded-row">
-                  <td colspan="5">
-                    <div class="trace-detail">
-                      <div class="detail-meta">
-                        <span>Trace ID: {publicTraceId(trace.id)}</span>
-                        <span>Logged as: {trace.key}</span>
-                        <span>Timestamp: {trace.timestamp || "—"}</span>
-                        {#each metadataEntries(trace) as [key, value]}
-                          <span>{key}: {formatMetadataValue(value)}</span>
-                        {/each}
-                      </div>
-
-                      <div class="conversation">
-                        {#each trace.messages as message}
-                          <div class="message" data-role={message.role || "unknown"}>
-                            <div class="message-role">
-                              {message.role || "message"}
-                              {#if message.tool_calls?.length}
-                                <span class="message-tag">tool calls</span>
-                              {/if}
-                              {#if message.function_call}
-                                <span class="message-tag">function call</span>
-                              {/if}
-                            </div>
-
-                            {#if typeof message.content === "string"}
-                              {#if longText(message.content)}
-                                <details class="message-details">
-                                  <summary>Expand content</summary>
-                                  <pre class="message-content">{message.content}</pre>
-                                </details>
-                              {:else}
-                                <pre class="message-content">{message.content}</pre>
-                              {/if}
-                            {:else if hasRenderableParts(message)}
-                              <div class="message-parts">
-                                {#each renderableParts(message) as part}
-                                  {#if isImagePart(part)}
-                                    <img class="trace-image" src={imageSrc(part)} alt={imageAlt(part)} />
-                                  {:else}
-                                    <pre class="message-content">{JSON.stringify(part, null, 2)}</pre>
-                                  {/if}
-                                {/each}
-                              </div>
-                            {/if}
-
-                            {#if message.tool_calls?.length}
-                              <div class="tool-blocks">
-                                {#each message.tool_calls as toolCall}
-                                  <pre class="tool-block">{JSON.stringify(toolCall, null, 2)}</pre>
-                                {/each}
-                              </div>
-                            {/if}
-
-                            {#if message.function_call}
-                              <pre class="tool-block">{JSON.stringify(message.function_call, null, 2)}</pre>
-                            {/if}
-                          </div>
-                        {/each}
-                      </div>
-                    </div>
-                  </td>
-                </tr>
-              {/if}
+                <div class="trace-list-heading">
+                  <span>Turn {(trace.step ?? 0) + 1}</span>
+                  <time>{formatRelativeTime(trace.timestamp)}</time>
+                </div>
+                <strong>{trace.request}</strong>
+                <p>{trace.preview}</p>
+                <div class="trace-list-meta">
+                  <span title={trace.run}>{shortRun(trace.run)}</span>
+                  {#if trace.toolCount}<span>{trace.toolCount} tool{trace.toolCount === 1 ? "" : "s"}</span>{/if}
+                  {#if annotationCount(trace.id)}<span class="annotation-count">{annotationCount(trace.id)} note{annotationCount(trace.id) === 1 ? "" : "s"}</span>{/if}
+                </div>
+              </button>
             {/each}
-          </tbody>
-        </table>
-      </div>
+          </div>
+          <div class="pagination">
+            <button type="button" onclick={gotoPrev} disabled={page === 0 || loading}>←</button>
+            <span>{page + 1} / {totalPages}</span>
+            <button type="button" onclick={gotoNext} disabled={page >= totalPages - 1 || loading}>→</button>
+          </div>
+        </aside>
 
-      <div class="pagination">
-        <button type="button" onclick={gotoPrev} disabled={page === 0 || loading}>
-          ← Previous
-        </button>
-        <span class="page-info">
-          Page {page + 1} of {totalPages}
-        </span>
-        <button
-          type="button"
-          onclick={gotoNext}
-          disabled={page >= totalPages - 1 || loading}
-        >
-          Next →
-        </button>
+        <main class="trace-inspector">
+          {#if selectedTrace}
+            <header class="inspector-header">
+              <div class="inspector-title">
+                <div>
+                  <span class="eyebrow">Turn {(selectedTrace.step ?? 0) + 1}</span>
+                  <h2>{selectedTrace.request}</h2>
+                </div>
+                <div class="inspector-actions">
+                  <button type="button" class="copy-button" onclick={copyTraceLink}>Copy link</button>
+                  <button type="button" class="copy-button" onclick={copyTraceId}>Copy trace ID</button>
+                </div>
+              </div>
+              <div class="inspector-chips">
+                <span class={`status status-${selectedTrace.status}`}>{selectedTrace.status}</span>
+                {#if selectedTrace.metadata?.provider}<span>{selectedTrace.metadata.provider}</span>{/if}
+                {#if selectedTrace.metadata?.model}<span>{selectedTrace.metadata.model}</span>{/if}
+                <span>{selectedTrace.toolCount} tool{selectedTrace.toolCount === 1 ? "" : "s"}</span>
+                <span>{selectedAnnotations.length} annotation{selectedAnnotations.length === 1 ? "" : "s"}</span>
+                <button
+                  type="button"
+                  class="annotation-toggle"
+                  onclick={() => (annotationPanelOpen = true)}
+                >Review annotations</button>
+              </div>
+              <details class="trace-metadata">
+                <summary>Trace details</summary>
+                <dl>
+                  <div><dt>Trace ID</dt><dd>{publicTraceId(selectedTrace.id)}</dd></div>
+                  <div><dt>Run</dt><dd>{selectedTrace.run}</dd></div>
+                  <div><dt>Timestamp</dt><dd>{selectedTrace.timestamp || "—"}</dd></div>
+                  {#each metadataEntries(selectedTrace) as [key, value]}
+                    <div><dt>{key}</dt><dd>{formatMetadataValue(value)}</dd></div>
+                  {/each}
+                </dl>
+              </details>
+            </header>
+
+            <div class="timeline">
+              {#each selectedTimeline as entry, timelineIndex (`${entry.kind}:${entry.messageIndex ?? entry.callMessageIndex}:${timelineIndex}`)}
+                {#if entry.kind === "tool"}
+                  <TraceToolCard
+                    step={entry}
+                    annotations={selectedAnnotations}
+                    onSelect={openSelectionEditor}
+                    onAnnotationClick={openAnnotationEditor}
+                  />
+                {:else}
+                  <TraceMessage
+                    message={entry.message}
+                    messageIndex={entry.messageIndex}
+                    annotations={selectedAnnotations}
+                    onSelect={openSelectionEditor}
+                    onAnnotationClick={openAnnotationEditor}
+                  />
+                {/if}
+              {/each}
+            </div>
+          {/if}
+        </main>
+
+        <aside class:open={annotationPanelOpen} class="annotations-panel">
+          <header>
+            <div>
+              <span class="eyebrow">Review</span>
+              <h3>Annotations</h3>
+            </div>
+            <div class="panel-header-actions">
+              <span class="panel-count">{selectedAnnotations.length}</span>
+              <button
+                type="button"
+                class="close-annotations"
+                aria-label="Close annotations"
+                onclick={() => (annotationPanelOpen = false)}
+              >×</button>
+            </div>
+          </header>
+          {#if selectedTagEntries.length}
+            <div class="tag-filters" aria-label="Filter annotations by tag">
+              <button
+                type="button"
+                class:active={!selectedTag}
+                onclick={() => (selectedTag = null)}
+              >All</button>
+              {#each selectedTagEntries as entry}
+                <button
+                  type="button"
+                  class:active={selectedTag === entry.tag}
+                  onclick={() => (selectedTag = entry.tag)}
+                >{entry.tag} <span>{entry.count}</span></button>
+              {/each}
+            </div>
+          {/if}
+          <p class="annotation-help">
+            Select text in a message, tool input, or result to add a note.
+          </p>
+          {#if !mutationAllowed}
+            <p class="write-warning">Sign in with Hugging Face to create or edit annotations.</p>
+          {/if}
+          <div class="annotation-list">
+            {#each visibleAnnotations as annotation (annotation.id)}
+              <article
+                class="annotation-card"
+                style={`--annotation-color: ${annotationColor(annotation)}`}
+              >
+                <button type="button" class="annotation-main" onclick={() => focusAnnotation(annotation)}>
+                  <q>{annotation.selected_text}</q>
+                  {#if annotation.note}<p>{annotation.note}</p>{/if}
+                </button>
+                <div class="annotation-card-footer">
+                  <div class="annotation-tags">
+                    {#each annotation.tags || [] as tag}<span>{tag}</span>{/each}
+                  </div>
+                  {#if mutationAllowed}
+                    <button
+                      type="button"
+                      class="edit-annotation"
+                      onclick={(event) =>
+                        openAnnotationEditor(
+                          annotation,
+                          event.currentTarget.getBoundingClientRect(),
+                        )}
+                    >Edit</button>
+                  {/if}
+                </div>
+              </article>
+            {/each}
+            {#if !visibleAnnotations.length}
+              <div class="annotation-empty">No annotations for this trace{selectedTag ? ` tagged “${selectedTag}”` : ""}.</div>
+            {/if}
+          </div>
+        </aside>
       </div>
     {/if}
   {/if}
 </div>
 
+{#if annotationEditor}
+  <div
+    class="annotation-popover"
+    style={editorPosition(annotationEditor.rect)}
+    role="dialog"
+    aria-label={annotationEditor.mode === "create" ? "Add annotation" : "Edit annotation"}
+  >
+    <div class="popover-header">
+      <strong>{annotationEditor.mode === "create" ? "Add annotation" : "Edit annotation"}</strong>
+      <button type="button" aria-label="Close" onclick={closeAnnotationEditor}>×</button>
+    </div>
+    <q>{annotationEditor.selectedText || annotationEditor.annotation?.selected_text}</q>
+    {#if mutationAllowed}
+      <label>
+        <span>Note</span>
+        <textarea bind:value={annotationEditor.note} rows="4" placeholder="What should a reviewer know?"></textarea>
+      </label>
+      <label>
+        <span>Tags</span>
+        <input
+          type="text"
+          bind:value={annotationEditor.tagsText}
+          placeholder="bug, evidence, important"
+          list="trace-annotation-tags"
+        />
+        <datalist id="trace-annotation-tags">
+          {#each availableTags as entry}<option value={entry.tag}></option>{/each}
+        </datalist>
+      </label>
+      {#if annotationError}<p class="popover-error">{annotationError}</p>{/if}
+      <div class="popover-actions">
+        {#if annotationEditor.mode === "edit"}
+          <button
+            type="button"
+            class="delete-button"
+            disabled={annotationSaving}
+            onclick={() => removeAnnotation(annotationEditor.annotation)}
+          >Delete</button>
+        {/if}
+        <span></span>
+        <button type="button" disabled={annotationSaving} onclick={closeAnnotationEditor}>Cancel</button>
+        <button type="button" class="save-button" disabled={annotationSaving} onclick={saveAnnotation}>
+          {annotationSaving ? "Saving…" : "Save"}
+        </button>
+      </div>
+    {:else}
+      <p class="write-warning">Sign in with Hugging Face using the sidebar before adding annotations.</p>
+    {/if}
+  </div>
+{/if}
+
 <style>
   .traces-page {
-    padding: 20px 24px;
-    overflow-y: auto;
+    display: flex;
     flex: 1;
+    min-width: 0;
+    min-height: 0;
+    flex-direction: column;
+    padding: 16px;
     background: var(--background-fill-primary, white);
   }
+
   .toolbar {
     display: flex;
     align-items: center;
-    gap: 12px;
-    margin-bottom: 16px;
+    gap: 10px;
+    margin-bottom: 12px;
   }
+
   .search-wrap {
     flex: 1;
   }
+
+  input,
+  textarea,
+  select,
+  button {
+    font: inherit;
+  }
+
   .search-wrap input,
   .filter-wrap select {
     width: 100%;
     border: 1px solid var(--border-color-primary, #e5e7eb);
     border-radius: var(--radius-md, 6px);
+    padding: 9px 11px;
     background: var(--background-fill-primary, white);
     color: var(--body-text-color, #1f2937);
-    font-size: 14px;
-    padding: 10px 12px;
-    font-family: inherit;
   }
+
   .filter-wrap {
     display: flex;
     align-items: center;
-    gap: 8px;
-    color: var(--body-text-color, #1f2937);
-    font-size: 14px;
-    white-space: nowrap;
-  }
-  .count {
-    margin-left: auto;
+    gap: 6px;
     color: var(--body-text-color-subdued, #6b7280);
-    font-size: 14px;
+    font-size: 12px;
     white-space: nowrap;
   }
-  .traces-table-wrap {
+
+  .count {
+    color: var(--body-text-color-subdued, #6b7280);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .trace-workspace {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(280px, 360px) minmax(480px, 1fr) minmax(260px, 320px);
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
     border: 1px solid var(--border-color-primary, #e5e7eb);
     border-radius: var(--radius-lg, 8px);
-    overflow: hidden;
     transition: opacity 0.15s ease;
   }
-  .traces-table-wrap.dim {
-    opacity: 0.55;
+
+  .trace-workspace.dim {
+    opacity: 0.62;
   }
-  .traces-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 14px;
-    table-layout: fixed;
-  }
-  .trace-id-col {
-    width: 140px;
-  }
-  .request-col {
-    width: auto;
-  }
-  .run-col {
-    width: 180px;
-  }
-  .step-col {
-    width: 76px;
-  }
-  .request-time-col {
-    width: 150px;
-  }
-  .traces-table th {
-    text-align: left;
-    padding: 10px 12px;
-    border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
-    color: var(--body-text-color-subdued, #6b7280);
-    font-weight: 600;
-    font-size: 12px;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    background: var(--background-fill-primary, white);
-  }
-  .traces-table td {
-    padding: 10px 12px;
-    border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
-    color: var(--body-text-color, #1f2937);
-    vertical-align: top;
-  }
-  .trace-row {
-    cursor: pointer;
-  }
-  .trace-row:hover {
-    background: var(--background-fill-secondary, #f9fafb);
-  }
-  .trace-id-chip {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 13px;
-    color: var(--body-text-color, #1f2937);
-  }
-  .request {
-    font-weight: 500;
-    margin-bottom: 4px;
-  }
-  .preview {
-    color: var(--body-text-color-subdued, #6b7280);
-    font-size: 13px;
-    line-height: 1.45;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-  .expanded-row td {
-    padding: 0;
-    background: var(--background-fill-secondary, #fafafa);
-  }
-  .trace-detail {
-    padding: 16px 18px 18px;
-  }
-  .detail-meta {
+
+  .trace-list,
+  .annotations-panel {
     display: flex;
-    gap: 16px;
-    flex-wrap: wrap;
-    color: var(--body-text-color-subdued, #6b7280);
-    font-size: 13px;
-    margin-bottom: 14px;
-  }
-  .conversation {
-    display: flex;
+    min-width: 0;
+    min-height: 0;
     flex-direction: column;
-    gap: 12px;
+    background: var(--background-fill-secondary, #f8fafc);
   }
-  .message {
-    border: 1px solid var(--border-color-primary, #e5e7eb);
-    border-radius: var(--radius-md, 6px);
-    background: var(--background-fill-primary, white);
-    padding: 12px;
+
+  .trace-list {
+    border-right: 1px solid var(--border-color-primary, #e5e7eb);
   }
-  .message-role {
-    margin-bottom: 8px;
-    color: var(--body-text-color-subdued, #6b7280);
-    font-size: 12px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
+
+  .trace-list-scroll {
+    flex: 1;
+    overflow-y: auto;
+  }
+
+  .trace-list-item {
+    display: block;
+    width: 100%;
+    border: 0;
+    border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
+    padding: 12px 13px;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .trace-list-item:hover {
+    background: color-mix(in srgb, var(--primary-500, #2563eb) 4%, transparent);
+  }
+
+  .trace-list-item.active {
+    background: color-mix(in srgb, var(--primary-500, #2563eb) 9%, transparent);
+    box-shadow: inset 3px 0 var(--primary-500, #2563eb);
+  }
+
+  .trace-list-heading,
+  .trace-list-meta {
     display: flex;
     align-items: center;
     gap: 8px;
-    flex-wrap: wrap;
-  }
-  .message-tag {
-    border: 1px solid var(--border-color-primary, #e5e7eb);
-    border-radius: 999px;
-    padding: 2px 8px;
+    color: var(--body-text-color-subdued, #6b7280);
     font-size: 11px;
-    font-weight: 500;
-    text-transform: none;
-    letter-spacing: 0;
   }
-  .message-content,
-  .tool-block {
-    margin: 0;
-    white-space: pre-wrap;
-    word-break: break-word;
-    font-family: inherit;
-    color: var(--body-text-color, #1f2937);
-    line-height: 1.5;
+
+  .trace-list-heading {
+    justify-content: space-between;
+    margin-bottom: 6px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
   }
-  .message-details summary {
-    cursor: pointer;
+
+  .trace-list-item strong,
+  .trace-list-item p {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+  }
+
+  .trace-list-item strong {
+    margin-bottom: 4px;
+    -webkit-line-clamp: 2;
+    font-size: 13px;
+    line-height: 1.35;
+  }
+
+  .trace-list-item p {
     margin-bottom: 8px;
     color: var(--body-text-color-subdued, #6b7280);
+    -webkit-line-clamp: 2;
+    font-size: 12px;
+    line-height: 1.4;
   }
-  .tool-blocks {
+
+  .trace-list-meta {
+    flex-wrap: wrap;
+  }
+
+  .trace-list-meta span:not(:last-child)::after {
+    margin-left: 8px;
+    content: "·";
+  }
+
+  .annotation-count {
+    color: var(--primary-600, #2563eb);
+    font-weight: 650;
+  }
+
+  .pagination {
     display: flex;
-    flex-direction: column;
-    gap: 8px;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    border-top: 1px solid var(--border-color-primary, #e5e7eb);
+    padding: 8px;
+    color: var(--body-text-color-subdued, #6b7280);
+    font-size: 12px;
+  }
+
+  .pagination button,
+  .copy-button,
+  .tag-filters button,
+  .edit-annotation,
+  .popover-actions button,
+  .popover-header button {
+    border: 1px solid var(--border-color-primary, #e5e7eb);
+    border-radius: 5px;
+    padding: 5px 8px;
+    background: var(--background-fill-primary, white);
+    color: var(--body-text-color, #1f2937);
+    cursor: pointer;
+  }
+
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .trace-inspector {
+    min-width: 0;
+    overflow-y: auto;
+    background: var(--background-fill-secondary, #f8fafc);
+  }
+
+  .inspector-header {
+    position: sticky;
+    z-index: 4;
+    top: 0;
+    border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
+    padding: 15px 18px 12px;
+    background: color-mix(in srgb, var(--background-fill-primary, white) 94%, transparent);
+    backdrop-filter: blur(10px);
+  }
+
+  .inspector-title {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .eyebrow {
+    display: block;
+    margin-bottom: 4px;
+    color: var(--body-text-color-subdued, #6b7280);
+    font-size: 10px;
+    font-weight: 750;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+  }
+
+  .inspector-title h2 {
+    max-width: 900px;
+    font-size: 17px;
+    line-height: 1.35;
+  }
+
+  .inspector-actions {
+    display: flex;
+    flex: none;
+    gap: 6px;
+  }
+
+  .copy-button {
+    font-size: 11px;
+  }
+
+  .inspector-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
     margin-top: 10px;
   }
-  .tool-block {
-    background: var(--background-fill-secondary, #f9fafb);
-    border-radius: var(--radius-md, 6px);
-    padding: 10px;
-    overflow-x: auto;
+
+  .inspector-chips span,
+  .annotation-toggle {
+    border: 1px solid var(--border-color-primary, #e5e7eb);
+    border-radius: 999px;
+    padding: 3px 7px;
+    background: var(--background-fill-primary, white);
+    color: var(--body-text-color-subdued, #6b7280);
+    font-size: 10px;
   }
-  .message-parts {
+
+  .annotation-toggle {
+    display: none;
+    cursor: pointer;
+  }
+
+  .inspector-chips .status {
+    color: #15803d;
+    font-weight: 700;
+  }
+
+  .inspector-chips .status-error,
+  .inspector-chips .status-failed {
+    color: #dc2626;
+  }
+
+  .trace-metadata {
+    margin-top: 10px;
+    color: var(--body-text-color-subdued, #6b7280);
+    font-size: 11px;
+  }
+
+  .trace-metadata summary {
+    cursor: pointer;
+    font-weight: 650;
+  }
+
+  .trace-metadata dl {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 16px;
+    margin-top: 8px;
+  }
+
+  .trace-metadata dl div {
+    min-width: 0;
+  }
+
+  .trace-metadata dt {
+    font-weight: 650;
+  }
+
+  .trace-metadata dd {
+    overflow: hidden;
+    margin: 2px 0 0;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .timeline {
     display: flex;
     flex-direction: column;
     gap: 10px;
+    padding: 14px 18px 40px;
   }
-  .trace-image {
-    max-width: 100%;
-    max-height: 360px;
+
+  .annotations-panel {
+    border-left: 1px solid var(--border-color-primary, #e5e7eb);
+    padding: 13px;
+    overflow-y: auto;
+  }
+
+  .annotations-panel > header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+  }
+
+  .annotations-panel h3 {
+    font-size: 15px;
+  }
+
+  .panel-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .panel-count {
+    display: grid;
+    place-items: center;
+    min-width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    background: var(--background-fill-primary, white);
+    color: var(--body-text-color-subdued, #6b7280);
+    font-size: 11px;
+  }
+
+  .close-annotations {
+    display: none;
+    border: 0;
+    background: transparent;
+    color: var(--body-text-color-subdued, #6b7280);
+    cursor: pointer;
+    font-size: 20px;
+  }
+
+  .tag-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 10px;
+  }
+
+  .tag-filters button {
+    padding: 3px 7px;
+    font-size: 10px;
+  }
+
+  .tag-filters button.active {
+    border-color: var(--primary-500, #2563eb);
+    color: var(--primary-600, #2563eb);
+  }
+
+  .tag-filters button span {
+    opacity: 0.65;
+  }
+
+  .annotation-help,
+  .write-warning,
+  .annotation-empty {
+    margin-bottom: 10px;
+    color: var(--body-text-color-subdued, #6b7280);
+    font-size: 11px;
+    line-height: 1.45;
+  }
+
+  .write-warning {
+    border-radius: 5px;
+    padding: 8px;
+    background: color-mix(in srgb, #f59e0b 12%, transparent);
+    color: #b45309;
+  }
+
+  .annotation-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .annotation-card {
     border: 1px solid var(--border-color-primary, #e5e7eb);
-    border-radius: var(--radius-md, 6px);
+    border-left: 3px solid var(--annotation-color);
+    border-radius: 6px;
+    background: var(--background-fill-primary, white);
   }
+
+  .annotation-main {
+    display: block;
+    width: 100%;
+    border: 0;
+    padding: 9px;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .annotation-main q {
+    display: -webkit-box;
+    overflow: hidden;
+    margin-bottom: 5px;
+    color: var(--body-text-color-subdued, #6b7280);
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    font-size: 11px;
+    font-style: italic;
+  }
+
+  .annotation-main p {
+    font-size: 12px;
+    line-height: 1.4;
+  }
+
+  .annotation-card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    border-top: 1px solid var(--border-color-primary, #e5e7eb);
+    padding: 6px 8px;
+  }
+
+  .annotation-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .annotation-tags span {
+    border-radius: 999px;
+    padding: 2px 5px;
+    background: color-mix(in srgb, var(--annotation-color) 14%, transparent);
+    color: var(--body-text-color, #1f2937);
+    font-size: 9px;
+  }
+
+  .edit-annotation {
+    padding: 2px 5px;
+    font-size: 9px;
+  }
+
+  .annotation-popover {
+    position: fixed;
+    z-index: 1000;
+    border: 1px solid var(--border-color-primary, #d1d5db);
+    border-radius: 8px;
+    padding: 12px;
+    background: var(--background-fill-primary, white);
+    color: var(--body-text-color, #1f2937);
+    box-shadow: 0 16px 45px rgb(0 0 0 / 24%);
+  }
+
+  .popover-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+  }
+
+  .popover-header button {
+    border: 0;
+    padding: 0 4px;
+    font-size: 20px;
+  }
+
+  .annotation-popover > q {
+    display: -webkit-box;
+    overflow: hidden;
+    margin-bottom: 10px;
+    color: var(--body-text-color-subdued, #6b7280);
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    font-size: 11px;
+    font-style: italic;
+  }
+
+  .annotation-popover label {
+    display: block;
+    margin-top: 8px;
+  }
+
+  .annotation-popover label > span {
+    display: block;
+    margin-bottom: 4px;
+    color: var(--body-text-color-subdued, #6b7280);
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+
+  .annotation-popover textarea,
+  .annotation-popover input {
+    width: 100%;
+    border: 1px solid var(--border-color-primary, #d1d5db);
+    border-radius: 5px;
+    padding: 7px 8px;
+    background: var(--background-fill-primary, white);
+    color: var(--body-text-color, #1f2937);
+    resize: vertical;
+  }
+
+  .popover-error {
+    margin-top: 8px;
+    color: #dc2626;
+    font-size: 11px;
+  }
+
+  .popover-actions {
+    display: grid;
+    grid-template-columns: max-content 1fr max-content max-content;
+    gap: 6px;
+    margin-top: 10px;
+  }
+
+  .popover-actions .save-button {
+    border-color: var(--primary-500, #2563eb);
+    background: var(--primary-500, #2563eb);
+    color: white;
+  }
+
+  .popover-actions .delete-button {
+    border-color: color-mix(in srgb, #dc2626 30%, transparent);
+    color: #dc2626;
+  }
+
   .empty-state {
     max-width: 640px;
     padding: 40px 24px;
     color: var(--body-text-color, #1f2937);
   }
+
   .empty-state h2 {
-    margin: 0 0 8px;
+    margin-bottom: 8px;
     font-size: 20px;
-    font-weight: 700;
   }
+
   .empty-state p {
-    margin: 12px 0 8px;
     color: var(--body-text-color-subdued, #6b7280);
   }
-  .pagination {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-    padding: 16px 0 4px;
+
+  @media (max-width: 1350px) {
+    .trace-workspace {
+      grid-template-columns: minmax(260px, 320px) minmax(440px, 1fr);
+    }
+
+    .annotation-toggle {
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .annotations-panel {
+      position: absolute;
+      z-index: 20;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      display: none;
+      width: min(340px, 90%);
+      box-shadow: -16px 0 40px rgb(0 0 0 / 18%);
+    }
+
+    .annotations-panel.open {
+      display: flex;
+    }
+
+    .close-annotations {
+      display: block;
+    }
   }
-  .pagination button {
-    border: 1px solid var(--border-color-primary, #e5e7eb);
-    border-radius: var(--radius-md, 6px);
-    background: var(--background-fill-primary, white);
-    color: var(--body-text-color, #1f2937);
-    font-size: 14px;
-    padding: 8px 14px;
-    cursor: pointer;
-    font-family: inherit;
-  }
-  .pagination button:hover:not(:disabled) {
-    background: var(--background-fill-secondary, #f9fafb);
-  }
-  .pagination button:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-  .page-info {
-    color: var(--body-text-color-subdued, #6b7280);
-    font-size: 14px;
-    min-width: 120px;
-    text-align: center;
-  }
-  @media (max-width: 1100px) {
+
+  @media (max-width: 900px) {
     .toolbar {
       flex-wrap: wrap;
     }
-    .count {
-      margin-left: 0;
+
+    .search-wrap {
+      flex-basis: 100%;
+    }
+
+    .trace-workspace {
+      display: flex;
+      overflow-y: auto;
+      flex-direction: column;
+    }
+
+    .trace-list {
+      max-height: 300px;
+      border-right: 0;
+      border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
+    }
+
+    .trace-inspector {
+      overflow: visible;
     }
   }
 </style>

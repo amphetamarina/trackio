@@ -630,6 +630,7 @@
         <Traces
           project={selectedProject}
           selectedRuns={selectedRunRecords}
+          mutationAllowed={mutationStatus.allowed}
         />
       {:else if currentPage === "system"}
         <SystemMetrics
