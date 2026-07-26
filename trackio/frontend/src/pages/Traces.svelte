@@ -1387,9 +1387,20 @@
   }
 
   .popover-actions .save-button {
-    border-color: var(--primary-500, #2563eb);
-    background: var(--primary-500, #2563eb);
+    border-color: var(--primary-700, #1d4ed8);
+    background: var(--primary-700, #1d4ed8);
     color: white;
+  }
+
+  .popover-actions .save-button:hover:not(:disabled) {
+    border-color: var(--primary-800, #1e40af);
+    background: var(--primary-800, #1e40af);
+    color: white;
+  }
+
+  .popover-actions .save-button:focus-visible {
+    outline: 3px solid color-mix(in srgb, var(--primary-300, #93c5fd) 60%, transparent);
+    outline-offset: 2px;
   }
 
   .popover-actions .delete-button {

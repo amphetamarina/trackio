@@ -110,7 +110,12 @@ def test_trace_inspector_annotations_persist(temp_dir):
             expect(dialog).to_be_visible()
             dialog.get_by_role("textbox", name="Note").fill("Review this phrase")
             dialog.get_by_role("combobox", name="Tags").fill("review, wording")
-            dialog.get_by_role("button", name="Save").click()
+            save_button = dialog.get_by_role("button", name="Save")
+            expect(save_button).to_have_css("background-color", "rgb(194, 65, 12)")
+            save_button.hover()
+            expect(save_button).to_have_css("background-color", "rgb(154, 52, 18)")
+            expect(save_button).to_have_css("color", "rgb(255, 255, 255)")
+            save_button.click()
 
             expect(
                 page.locator(".message-card.role-user .annotation-highlight")
