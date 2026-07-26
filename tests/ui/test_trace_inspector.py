@@ -23,7 +23,7 @@ def test_trace_inspector_annotations_persist(temp_dir):
                                 "type": "function",
                                 "function": {
                                     "name": "read",
-                                    "arguments": {"path": "/tmp/example.txt"},
+                                    "arguments": {"path": "/tmp/example.ts"},
                                 },
                             }
                         ],
@@ -32,9 +32,15 @@ def test_trace_inspector_annotations_persist(temp_dir):
                         "role": "tool",
                         "tool_call_id": "call-1",
                         "name": "read",
-                        "content": "tool result text",
+                        "content": "export const answer: number = 42;",
                     },
-                    {"role": "assistant", "content": "Inspection complete."},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "## Result\n\nInspection **complete**.\n\n"
+                            "```typescript\nconst status: string = 'done';\n```"
+                        ),
+                    },
                 ],
                 metadata={"model": "test-model", "status": "settled"},
             )
@@ -62,19 +68,37 @@ def test_trace_inspector_annotations_persist(temp_dir):
             expect(page.locator(".tool-card")).to_have_count(1)
             page.locator(".tool-card summary").click()
             expect(page.locator(".tool-body section").nth(0)).to_contain_text(
-                "/tmp/example.txt"
+                "/tmp/example.ts"
             )
             expect(page.locator(".tool-body section").nth(1)).to_contain_text(
-                "tool result text"
+                "export const answer: number = 42;"
             )
+            expect(page.locator(".tool-body section").nth(1)).to_contain_text(
+                "TypeScript"
+            )
+            expect(
+                page.locator(
+                    ".message-card.role-assistant .markdown-heading-2",
+                    has_text="Result",
+                )
+            ).to_be_visible()
+            assistant = page.locator(".message-card.role-assistant").last
+            expect(assistant.locator(".hljs-keyword")).to_have_text("const")
+            assistant.get_by_role("button", name="Show Markdown source").click()
+            expect(assistant.locator(".message-source")).to_contain_text("## Result")
+            assistant.get_by_role("button", name="Show rendered Markdown").click()
+            expect(assistant.locator(".markdown-heading-2")).to_have_text("Result")
 
             annotatable = page.locator(".message-card.role-user .annotatable-text")
             annotatable.evaluate(
                 """element => {
-                    const text = element.querySelector('span').firstChild;
+                    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                    let text = walker.nextNode();
+                    while (text && !text.data.includes('inspect')) text = walker.nextNode();
+                    const start = text.data.indexOf('inspect');
                     const range = document.createRange();
-                    range.setStart(text, 7);
-                    range.setEnd(text, 14);
+                    range.setStart(text, start);
+                    range.setEnd(text, start + 'inspect'.length);
                     const selection = window.getSelection();
                     selection.removeAllRanges();
                     selection.addRange(range);
@@ -88,14 +112,45 @@ def test_trace_inspector_annotations_persist(temp_dir):
             dialog.get_by_role("combobox", name="Tags").fill("review, wording")
             dialog.get_by_role("button", name="Save").click()
 
-            expect(page.locator(".annotation-highlight")).to_have_text("inspect")
+            expect(
+                page.locator(".message-card.role-user .annotation-highlight")
+            ).to_have_text("inspect")
             expect(page.locator(".annotation-card")).to_contain_text(
                 "Review this phrase"
             )
 
+            code = (
+                page.locator(".tool-body section").nth(1).locator(".annotatable-text")
+            )
+            code.evaluate(
+                """element => {
+                    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                    let text = walker.nextNode();
+                    while (text && !text.data.includes('answer')) text = walker.nextNode();
+                    const start = text.data.indexOf('answer');
+                    const range = document.createRange();
+                    range.setStart(text, start);
+                    range.setEnd(text, start + 'answer'.length);
+                    const selection = window.getSelection();
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    element.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+                }"""
+            )
+            dialog = page.get_by_role("dialog", name="Add annotation")
+            dialog.get_by_role("textbox", name="Note").fill("Check this code")
+            dialog.get_by_role("combobox", name="Tags").fill("code")
+            dialog.get_by_role("button", name="Save").click()
+            expect(page.locator(".annotation-highlight")).to_have_count(2)
+            expect(
+                page.locator(".tool-body section")
+                .nth(1)
+                .locator(".annotation-highlight")
+            ).to_have_text("answer")
+
             page.reload()
-            expect(page.locator(".annotation-highlight")).to_have_text("inspect")
-            page.locator(".annotation-highlight").click()
+            expect(page.locator(".annotation-highlight")).to_have_count(2)
+            page.locator(".message-card.role-user .annotation-highlight").click()
             expect(page.get_by_role("dialog", name="Edit annotation")).to_be_visible()
 
             browser.close()

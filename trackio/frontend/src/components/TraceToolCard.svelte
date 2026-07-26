@@ -1,6 +1,10 @@
 <script>
   import AnnotatableText from "./AnnotatableText.svelte";
   import {
+    languageLabel,
+    toolResultLanguage,
+  } from "../lib/contentRendering.js";
+  import {
     annotationsForTarget,
     parseToolArguments,
     textFromContent,
@@ -17,16 +21,24 @@
 
   let name = $derived(toolName(step.call));
   let summary = $derived(toolSummary(step.call));
+  let parsedArguments = $derived(parseToolArguments(step.call));
   let argumentsText = $derived.by(() => {
-    const value = parseToolArguments(step.call);
-    if (typeof value === "string") return value;
+    if (typeof parsedArguments === "string") return parsedArguments;
     try {
-      return JSON.stringify(value, null, 2);
+      return JSON.stringify(parsedArguments, null, 2);
     } catch {
-      return String(value);
+      return String(parsedArguments);
     }
   });
+  let inputLanguage = $derived(
+    typeof parsedArguments === "string"
+      ? name === "bash"
+        ? "bash"
+        : "plaintext"
+      : "json",
+  );
   let resultText = $derived(textFromContent(step.result?.content));
+  let resultLanguage = $derived(toolResultLanguage(step.call, resultText));
   let argumentAnnotations = $derived(
     annotationsForTarget(
       annotations,
@@ -57,7 +69,10 @@
   </summary>
   <div class="tool-body">
     <section>
-      <h4>Input</h4>
+      <div class="tool-section-heading">
+        <h4>Input</h4>
+        <span>{languageLabel(inputLanguage)}</span>
+      </div>
       <div data-annotation-target={`${step.callMessageIndex}:${step.callTarget}`}>
         <AnnotatableText
           text={argumentsText}
@@ -66,12 +81,17 @@
           contentTarget={step.callTarget}
           {onSelect}
           {onAnnotationClick}
+          format="code"
+          language={inputLanguage}
           className="tool-content"
         />
       </div>
     </section>
     <section>
-      <h4>Result</h4>
+      <div class="tool-section-heading">
+        <h4>Result</h4>
+        {#if step.result}<span>{languageLabel(resultLanguage)}</span>{/if}
+      </div>
       {#if step.result}
         <div data-annotation-target={`${step.resultMessageIndex}:content`}>
           <AnnotatableText
@@ -81,6 +101,8 @@
             contentTarget="content"
             {onSelect}
             {onAnnotationClick}
+            format="code"
+            language={resultLanguage}
             className="tool-content"
           />
         </div>
@@ -93,25 +115,33 @@
 
 <style>
   .tool-card {
-    border: 1px solid var(--border-color-primary, #e5e7eb);
-    border-left: 3px solid var(--border-color-primary, #d1d5db);
-    border-radius: var(--radius-md, 6px);
-    background: var(--background-fill-primary, white);
+    width: min(100%, 980px);
+    margin: 0 auto;
     overflow: hidden;
+    border: 1px solid var(--border-color-primary, #dedcd6);
+    border-radius: 8px;
+    background: var(--background-fill-primary, white);
+    font-family: var(--trace-font-ui, sans-serif);
+    box-shadow: 0 1px 0 rgb(0 0 0 / 2%);
   }
 
   .tool-card.error {
-    border-left-color: var(--error-text-color, #dc2626);
+    border-color: color-mix(in srgb, var(--error-text-color, #dc2626) 42%, var(--border-color-primary, #dedcd6));
   }
 
   summary {
     display: grid;
-    grid-template-columns: 22px max-content minmax(0, 1fr) max-content;
+    grid-template-columns: 24px max-content minmax(0, 1fr) max-content;
     align-items: center;
-    gap: 8px;
-    padding: 10px 12px;
+    gap: 10px;
+    min-height: 48px;
+    padding: 9px 13px;
     cursor: pointer;
     list-style: none;
+  }
+
+  summary:hover {
+    background: color-mix(in srgb, var(--background-fill-secondary, #f8fafc) 72%, transparent);
   }
 
   summary::-webkit-details-marker {
@@ -121,12 +151,14 @@
   .tool-icon {
     display: grid;
     place-items: center;
-    width: 20px;
-    height: 20px;
+    width: 22px;
+    height: 22px;
     border-radius: 5px;
-    background: var(--background-fill-secondary, #f3f4f6);
-    color: var(--body-text-color-subdued, #6b7280);
+    background: var(--background-fill-secondary, #f2f2ef);
+    color: var(--body-text-color-subdued, #626262);
+    font-size: 15px;
     font-weight: 700;
+    transition: transform 0.15s ease;
   }
 
   details[open] .tool-icon {
@@ -140,66 +172,102 @@
   }
 
   .tool-name {
-    font-weight: 650;
-    color: var(--body-text-color, #1f2937);
+    color: var(--body-text-color, #242424);
+    font-size: 13px;
+    font-weight: 720;
   }
 
   .tool-summary {
     overflow: hidden;
-    color: var(--body-text-color-subdued, #6b7280);
+    color: var(--body-text-color-subdued, #686868);
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-family: var(--trace-font-code, monospace);
     font-size: 12px;
+    letter-spacing: -0.015em;
   }
 
   .tool-status {
     border-radius: 999px;
-    padding: 2px 7px;
-    background: color-mix(in srgb, #16a34a 12%, transparent);
+    padding: 3px 8px;
+    background: color-mix(in srgb, #16a34a 11%, transparent);
     color: #15803d;
-    font-size: 11px;
-    font-weight: 650;
+    font-size: 9px;
+    font-weight: 750;
     text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.075em;
   }
 
   .tool-status.status-error {
-    background: color-mix(in srgb, #dc2626 12%, transparent);
+    background: color-mix(in srgb, #dc2626 11%, transparent);
     color: #dc2626;
   }
 
   .tool-body {
     display: grid;
-    gap: 12px;
-    padding: 0 12px 12px 42px;
+    gap: 18px;
+    border-top: 1px solid var(--border-color-primary, #e5e7eb);
+    padding: 17px 18px 19px 47px;
   }
 
   section {
     min-width: 0;
   }
 
-  h4 {
-    margin-bottom: 6px;
-    color: var(--body-text-color-subdued, #6b7280);
-    font-size: 10px;
-    font-weight: 700;
+  .tool-section-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 7px;
+  }
+
+  .tool-section-heading h4,
+  .tool-section-heading span {
+    color: var(--body-text-color-subdued, #686868);
+    font-size: 9px;
+    font-weight: 750;
     text-transform: uppercase;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.105em;
+  }
+
+  .tool-section-heading span {
+    font-weight: 600;
+    letter-spacing: 0.06em;
   }
 
   :global(.tool-content) {
-    max-height: 360px;
+    max-height: 520px;
     overflow: auto;
-    border-radius: 5px;
-    padding: 10px;
-    background: var(--background-fill-secondary, #f8fafc);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 12px;
+    border: 1px solid color-mix(in srgb, var(--border-color-primary, #e5e7eb) 80%, transparent);
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--background-fill-secondary, #f7f7f4) 86%, var(--background-fill-primary, white));
+  }
+
+  :global(.tool-content .code-block) {
+    padding: 16px;
+  }
+
+  :global(.tool-content .code-block::before) {
+    display: none;
   }
 
   .empty-result {
-    color: var(--body-text-color-subdued, #6b7280);
+    color: var(--body-text-color-subdued, #686868);
     font-size: 13px;
+  }
+
+  @media (max-width: 720px) {
+    summary {
+      grid-template-columns: 24px max-content minmax(0, 1fr);
+    }
+
+    .tool-status {
+      display: none;
+    }
+
+    .tool-body {
+      padding-left: 18px;
+    }
   }
 </style>

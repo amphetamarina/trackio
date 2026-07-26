@@ -11,6 +11,7 @@
     getTraceSteps,
     updateTraceAnnotation,
   } from "../lib/api.js";
+  import { markdownPlainText } from "../lib/contentRendering.js";
   import {
     annotationColor,
     buildTraceTimeline,
@@ -68,8 +69,10 @@
   function normalizeTrace(trace, runLabel) {
     const messages = Array.isArray(trace.messages) ? trace.messages : [];
     const firstUser = messages.find((message) => message?.role === "user");
-    const request = textFromContent(firstUser?.content) || "(no user message)";
-    const preview = finalAssistantText(messages) || "(no assistant response)";
+    const request =
+      markdownPlainText(textFromContent(firstUser?.content)) || "(no user message)";
+    const preview =
+      markdownPlainText(finalAssistantText(messages)) || "(no assistant response)";
     const toolCount = messages.reduce(
       (count, message) => count + (message?.tool_calls?.length || 0),
       0,
@@ -605,39 +608,41 @@
         <main class="trace-inspector">
           {#if selectedTrace}
             <header class="inspector-header">
-              <div class="inspector-title">
-                <div>
-                  <span class="eyebrow">Turn {(selectedTrace.step ?? 0) + 1}</span>
-                  <h2>{selectedTrace.request}</h2>
+              <div class="inspector-header-inner">
+                <div class="inspector-title">
+                  <div>
+                    <span class="eyebrow">Turn {(selectedTrace.step ?? 0) + 1}</span>
+                    <h2>{selectedTrace.request}</h2>
+                  </div>
+                  <div class="inspector-actions">
+                    <button type="button" class="copy-button" onclick={copyTraceLink}>Copy link</button>
+                    <button type="button" class="copy-button" onclick={copyTraceId}>Copy trace ID</button>
+                  </div>
                 </div>
-                <div class="inspector-actions">
-                  <button type="button" class="copy-button" onclick={copyTraceLink}>Copy link</button>
-                  <button type="button" class="copy-button" onclick={copyTraceId}>Copy trace ID</button>
+                <div class="inspector-chips">
+                  <span class={`status status-${selectedTrace.status}`}>{selectedTrace.status}</span>
+                  {#if selectedTrace.metadata?.provider}<span>{selectedTrace.metadata.provider}</span>{/if}
+                  {#if selectedTrace.metadata?.model}<span>{selectedTrace.metadata.model}</span>{/if}
+                  <span>{selectedTrace.toolCount} tool{selectedTrace.toolCount === 1 ? "" : "s"}</span>
+                  <span>{selectedAnnotations.length} annotation{selectedAnnotations.length === 1 ? "" : "s"}</span>
+                  <button
+                    type="button"
+                    class="annotation-toggle"
+                    onclick={() => (annotationPanelOpen = true)}
+                  >Review annotations</button>
                 </div>
+                <details class="trace-metadata">
+                  <summary>Trace details</summary>
+                  <dl>
+                    <div><dt>Trace ID</dt><dd>{publicTraceId(selectedTrace.id)}</dd></div>
+                    <div><dt>Run</dt><dd>{selectedTrace.run}</dd></div>
+                    <div><dt>Timestamp</dt><dd>{selectedTrace.timestamp || "—"}</dd></div>
+                    {#each metadataEntries(selectedTrace) as [key, value]}
+                      <div><dt>{key}</dt><dd>{formatMetadataValue(value)}</dd></div>
+                    {/each}
+                  </dl>
+                </details>
               </div>
-              <div class="inspector-chips">
-                <span class={`status status-${selectedTrace.status}`}>{selectedTrace.status}</span>
-                {#if selectedTrace.metadata?.provider}<span>{selectedTrace.metadata.provider}</span>{/if}
-                {#if selectedTrace.metadata?.model}<span>{selectedTrace.metadata.model}</span>{/if}
-                <span>{selectedTrace.toolCount} tool{selectedTrace.toolCount === 1 ? "" : "s"}</span>
-                <span>{selectedAnnotations.length} annotation{selectedAnnotations.length === 1 ? "" : "s"}</span>
-                <button
-                  type="button"
-                  class="annotation-toggle"
-                  onclick={() => (annotationPanelOpen = true)}
-                >Review annotations</button>
-              </div>
-              <details class="trace-metadata">
-                <summary>Trace details</summary>
-                <dl>
-                  <div><dt>Trace ID</dt><dd>{publicTraceId(selectedTrace.id)}</dd></div>
-                  <div><dt>Run</dt><dd>{selectedTrace.run}</dd></div>
-                  <div><dt>Timestamp</dt><dd>{selectedTrace.timestamp || "—"}</dd></div>
-                  {#each metadataEntries(selectedTrace) as [key, value]}
-                    <div><dt>{key}</dt><dd>{formatMetadataValue(value)}</dd></div>
-                  {/each}
-                </dl>
-              </details>
             </header>
 
             <div class="timeline">
@@ -792,20 +797,24 @@
 
 <style>
   .traces-page {
+    --trace-font-ui: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --trace-font-reading: Charter, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --trace-font-code: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
     display: flex;
     flex: 1;
     min-width: 0;
     min-height: 0;
     flex-direction: column;
-    padding: 16px;
+    padding: 18px 20px 20px;
     background: var(--background-fill-primary, white);
+    font-family: var(--trace-font-ui);
   }
 
   .toolbar {
     display: flex;
     align-items: center;
-    gap: 10px;
-    margin-bottom: 12px;
+    gap: 12px;
+    margin-bottom: 14px;
   }
 
   .search-wrap {
@@ -822,37 +831,49 @@
   .search-wrap input,
   .filter-wrap select {
     width: 100%;
-    border: 1px solid var(--border-color-primary, #e5e7eb);
-    border-radius: var(--radius-md, 6px);
-    padding: 9px 11px;
+    min-height: 40px;
+    border: 1px solid var(--border-color-primary, #dedcd6);
+    border-radius: 7px;
+    padding: 9px 12px;
     background: var(--background-fill-primary, white);
-    color: var(--body-text-color, #1f2937);
+    color: var(--body-text-color, #242424);
+    font-size: 13px;
+    outline: none;
+  }
+
+  .search-wrap input:focus,
+  .filter-wrap select:focus {
+    border-color: color-mix(in srgb, var(--color-accent, #f97316) 58%, var(--border-color-primary, #dedcd6));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent, #f97316) 10%, transparent);
   }
 
   .filter-wrap {
     display: flex;
     align-items: center;
-    gap: 6px;
-    color: var(--body-text-color-subdued, #6b7280);
-    font-size: 12px;
+    gap: 7px;
+    color: var(--body-text-color-subdued, #626262);
+    font-size: 11px;
+    font-weight: 650;
     white-space: nowrap;
   }
 
   .count {
-    color: var(--body-text-color-subdued, #6b7280);
+    color: var(--body-text-color-subdued, #626262);
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
 
   .trace-workspace {
     position: relative;
     display: grid;
-    grid-template-columns: minmax(280px, 360px) minmax(480px, 1fr) minmax(260px, 320px);
+    grid-template-columns: clamp(320px, 20vw, 400px) minmax(540px, 1fr) clamp(290px, 18vw, 360px);
     flex: 1;
     min-height: 0;
     overflow: hidden;
-    border: 1px solid var(--border-color-primary, #e5e7eb);
-    border-radius: var(--radius-lg, 8px);
+    border: 1px solid var(--border-color-primary, #dedcd6);
+    border-radius: 10px;
+    background: var(--background-fill-primary, white);
     transition: opacity 0.15s ease;
   }
 
@@ -866,7 +887,7 @@
     min-width: 0;
     min-height: 0;
     flex-direction: column;
-    background: var(--background-fill-secondary, #f8fafc);
+    background: color-mix(in srgb, var(--background-fill-secondary, #f8fafc) 74%, var(--background-fill-primary, white));
   }
 
   .trace-list {
@@ -882,8 +903,8 @@
     display: block;
     width: 100%;
     border: 0;
-    border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
-    padding: 12px 13px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border-color-primary, #e5e7eb) 76%, transparent);
+    padding: 15px 16px 14px;
     background: transparent;
     color: inherit;
     cursor: pointer;
@@ -891,12 +912,12 @@
   }
 
   .trace-list-item:hover {
-    background: color-mix(in srgb, var(--primary-500, #2563eb) 4%, transparent);
+    background: color-mix(in srgb, var(--color-accent, #f97316) 4%, transparent);
   }
 
   .trace-list-item.active {
-    background: color-mix(in srgb, var(--primary-500, #2563eb) 9%, transparent);
-    box-shadow: inset 3px 0 var(--primary-500, #2563eb);
+    background: color-mix(in srgb, var(--color-accent, #f97316) 8%, transparent);
+    box-shadow: inset 3px 0 var(--color-accent, #f97316);
   }
 
   .trace-list-heading,
@@ -904,15 +925,17 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    color: var(--body-text-color-subdued, #6b7280);
-    font-size: 11px;
+    color: var(--body-text-color-subdued, #686868);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
   }
 
   .trace-list-heading {
     justify-content: space-between;
-    margin-bottom: 6px;
+    margin-bottom: 7px;
+    font-weight: 700;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.085em;
   }
 
   .trace-list-item strong,
@@ -923,18 +946,21 @@
   }
 
   .trace-list-item strong {
-    margin-bottom: 4px;
+    margin-bottom: 5px;
+    color: var(--body-text-color, #242424);
     -webkit-line-clamp: 2;
     font-size: 13px;
-    line-height: 1.35;
+    font-weight: 690;
+    line-height: 1.42;
+    letter-spacing: -0.008em;
   }
 
   .trace-list-item p {
-    margin-bottom: 8px;
-    color: var(--body-text-color-subdued, #6b7280);
+    margin-bottom: 10px;
+    color: var(--body-text-color-subdued, #626262);
     -webkit-line-clamp: 2;
     font-size: 12px;
-    line-height: 1.4;
+    line-height: 1.48;
   }
 
   .trace-list-meta {
@@ -955,11 +981,12 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 10px;
-    border-top: 1px solid var(--border-color-primary, #e5e7eb);
-    padding: 8px;
-    color: var(--body-text-color-subdued, #6b7280);
-    font-size: 12px;
+    gap: 12px;
+    border-top: 1px solid var(--border-color-primary, #dedcd6);
+    padding: 10px;
+    color: var(--body-text-color-subdued, #626262);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
   }
 
   .pagination button,
@@ -968,12 +995,21 @@
   .edit-annotation,
   .popover-actions button,
   .popover-header button {
-    border: 1px solid var(--border-color-primary, #e5e7eb);
-    border-radius: 5px;
-    padding: 5px 8px;
+    border: 1px solid var(--border-color-primary, #dedcd6);
+    border-radius: 6px;
+    padding: 6px 9px;
     background: var(--background-fill-primary, white);
-    color: var(--body-text-color, #1f2937);
+    color: var(--body-text-color, #242424);
     cursor: pointer;
+  }
+
+  .pagination button:hover,
+  .copy-button:hover,
+  .tag-filters button:hover,
+  .edit-annotation:hover,
+  .popover-actions button:hover {
+    border-color: color-mix(in srgb, var(--body-text-color, #242424) 24%, var(--border-color-primary, #dedcd6));
+    background: var(--background-fill-secondary, #f8fafc);
   }
 
   button:disabled {
@@ -984,40 +1020,53 @@
   .trace-inspector {
     min-width: 0;
     overflow-y: auto;
-    background: var(--background-fill-secondary, #f8fafc);
+    background: color-mix(in srgb, var(--background-fill-primary, white) 96%, #f7f4ee);
+    scrollbar-gutter: stable;
   }
 
   .inspector-header {
     position: sticky;
     z-index: 4;
     top: 0;
-    border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
-    padding: 15px 18px 12px;
-    background: color-mix(in srgb, var(--background-fill-primary, white) 94%, transparent);
-    backdrop-filter: blur(10px);
+    border-bottom: 1px solid color-mix(in srgb, var(--border-color-primary, #dedcd6) 78%, transparent);
+    background: color-mix(in srgb, var(--background-fill-primary, white) 95%, transparent);
+    backdrop-filter: blur(14px);
+  }
+
+  .inspector-header-inner {
+    width: min(100%, 1040px);
+    margin: 0 auto;
+    padding: 20px clamp(22px, 3vw, 42px) 15px;
   }
 
   .inspector-title {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 12px;
+    gap: 24px;
   }
 
   .eyebrow {
     display: block;
-    margin-bottom: 4px;
-    color: var(--body-text-color-subdued, #6b7280);
+    margin-bottom: 6px;
+    color: var(--body-text-color-subdued, #626262);
     font-size: 10px;
     font-weight: 750;
     text-transform: uppercase;
-    letter-spacing: 0.1em;
+    letter-spacing: 0.115em;
   }
 
   .inspector-title h2 {
-    max-width: 900px;
-    font-size: 17px;
-    line-height: 1.35;
+    display: -webkit-box;
+    max-width: 72ch;
+    overflow: hidden;
+    color: var(--body-text-color, #242424);
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    font-size: clamp(18px, 1.25vw, 22px);
+    font-weight: 720;
+    line-height: 1.32;
+    letter-spacing: -0.022em;
   }
 
   .inspector-actions {
@@ -1027,24 +1076,28 @@
   }
 
   .copy-button {
-    font-size: 11px;
+    color: var(--body-text-color-subdued, #626262);
+    font-size: 10px;
+    font-weight: 650;
+    white-space: nowrap;
   }
 
   .inspector-chips {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    margin-top: 10px;
+    margin-top: 13px;
   }
 
   .inspector-chips span,
   .annotation-toggle {
-    border: 1px solid var(--border-color-primary, #e5e7eb);
+    border: 1px solid var(--border-color-primary, #dedcd6);
     border-radius: 999px;
-    padding: 3px 7px;
+    padding: 4px 8px;
     background: var(--background-fill-primary, white);
-    color: var(--body-text-color-subdued, #6b7280);
+    color: var(--body-text-color-subdued, #626262);
     font-size: 10px;
+    line-height: 1;
   }
 
   .annotation-toggle {
@@ -1063,8 +1116,8 @@
   }
 
   .trace-metadata {
-    margin-top: 10px;
-    color: var(--body-text-color-subdued, #6b7280);
+    margin-top: 12px;
+    color: var(--body-text-color-subdued, #626262);
     font-size: 11px;
   }
 
@@ -1097,26 +1150,31 @@
 
   .timeline {
     display: flex;
+    width: min(100%, 1040px);
+    margin: 0 auto;
     flex-direction: column;
-    gap: 10px;
-    padding: 14px 18px 40px;
+    gap: 13px;
+    padding: 13px clamp(22px, 3vw, 42px) 72px;
   }
 
   .annotations-panel {
-    border-left: 1px solid var(--border-color-primary, #e5e7eb);
-    padding: 13px;
+    border-left: 1px solid var(--border-color-primary, #dedcd6);
+    padding: 18px 16px;
     overflow-y: auto;
+    scrollbar-gutter: stable;
   }
 
   .annotations-panel > header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 10px;
+    margin-bottom: 14px;
   }
 
   .annotations-panel h3 {
-    font-size: 15px;
+    color: var(--body-text-color, #242424);
+    font-size: 16px;
+    letter-spacing: -0.015em;
   }
 
   .panel-header-actions {
@@ -1148,12 +1206,12 @@
   .tag-filters {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
-    margin-bottom: 10px;
+    gap: 6px;
+    margin-bottom: 14px;
   }
 
   .tag-filters button {
-    padding: 3px 7px;
+    padding: 4px 8px;
     font-size: 10px;
   }
 
@@ -1169,10 +1227,10 @@
   .annotation-help,
   .write-warning,
   .annotation-empty {
-    margin-bottom: 10px;
-    color: var(--body-text-color-subdued, #6b7280);
-    font-size: 11px;
-    line-height: 1.45;
+    margin-bottom: 14px;
+    color: var(--body-text-color-subdued, #626262);
+    font-size: 12px;
+    line-height: 1.55;
   }
 
   .write-warning {
@@ -1185,13 +1243,13 @@
   .annotation-list {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
   }
 
   .annotation-card {
-    border: 1px solid var(--border-color-primary, #e5e7eb);
+    border: 1px solid var(--border-color-primary, #dedcd6);
     border-left: 3px solid var(--annotation-color);
-    border-radius: 6px;
+    border-radius: 7px;
     background: var(--background-fill-primary, white);
   }
 
@@ -1199,7 +1257,7 @@
     display: block;
     width: 100%;
     border: 0;
-    padding: 9px;
+    padding: 11px;
     background: transparent;
     color: inherit;
     cursor: pointer;
@@ -1209,17 +1267,20 @@
   .annotation-main q {
     display: -webkit-box;
     overflow: hidden;
-    margin-bottom: 5px;
-    color: var(--body-text-color-subdued, #6b7280);
+    margin-bottom: 7px;
+    color: var(--body-text-color-subdued, #626262);
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 3;
-    font-size: 11px;
+    font-family: var(--trace-font-reading);
+    font-size: 12px;
     font-style: italic;
+    line-height: 1.45;
   }
 
   .annotation-main p {
+    color: var(--body-text-color, #242424);
     font-size: 12px;
-    line-height: 1.4;
+    line-height: 1.5;
   }
 
   .annotation-card-footer {
@@ -1254,11 +1315,12 @@
     position: fixed;
     z-index: 1000;
     border: 1px solid var(--border-color-primary, #d1d5db);
-    border-radius: 8px;
-    padding: 12px;
+    border-radius: 10px;
+    padding: 15px;
     background: var(--background-fill-primary, white);
-    color: var(--body-text-color, #1f2937);
-    box-shadow: 0 16px 45px rgb(0 0 0 / 24%);
+    color: var(--body-text-color, #242424);
+    font-family: var(--trace-font-ui);
+    box-shadow: 0 20px 55px rgb(0 0 0 / 20%);
   }
 
   .popover-header {
@@ -1350,9 +1412,9 @@
     color: var(--body-text-color-subdued, #6b7280);
   }
 
-  @media (max-width: 1350px) {
+  @media (max-width: 1500px) {
     .trace-workspace {
-      grid-template-columns: minmax(260px, 320px) minmax(440px, 1fr);
+      grid-template-columns: minmax(290px, 340px) minmax(460px, 1fr);
     }
 
     .annotation-toggle {
@@ -1380,7 +1442,11 @@
     }
   }
 
-  @media (max-width: 900px) {
+  @media (max-width: 1050px) {
+    .traces-page {
+      padding: 12px;
+    }
+
     .toolbar {
       flex-wrap: wrap;
     }
@@ -1396,13 +1462,48 @@
     }
 
     .trace-list {
-      max-height: 300px;
+      max-height: 320px;
       border-right: 0;
       border-bottom: 1px solid var(--border-color-primary, #e5e7eb);
     }
 
     .trace-inspector {
       overflow: visible;
+    }
+
+    .inspector-header-inner,
+    .timeline {
+      padding-right: 20px;
+      padding-left: 20px;
+    }
+  }
+
+  @media (max-width: 700px) {
+    .filter-wrap {
+      flex: 1;
+    }
+
+    .count {
+      width: 100%;
+    }
+
+    .inspector-title {
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .inspector-actions {
+      order: 2;
+    }
+
+    .trace-metadata dl {
+      grid-template-columns: 1fr;
+    }
+
+    .annotation-popover {
+      right: 12px;
+      left: 12px !important;
+      width: auto !important;
     }
   }
 </style>
